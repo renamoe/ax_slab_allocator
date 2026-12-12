@@ -1,6 +1,11 @@
-//! Slab allocator for `no_std` systems. It uses multiple slabs with blocks of
-//! different sizes and a [buddy_system_allocator] for blocks larger than 4096
+//! Slab allocator for `no_std` systems. It uses multiple fixed-size slabs with
+//! blocks of different sizes (`64` to `4096` bytes) and a
+//! [buddy_system_allocator] for slab refills and blocks larger than `4096`
 //! bytes.
+//!
+//! All slabs start empty and lazily allocate `64 * BLK_SIZE` bytes from the
+//! backing [`buddy_system_allocator::Heap<32>`] on demand. [`Heap`] provides
+//! no internal synchronization and requires `&mut self` for operations.
 //!
 //! It's based on <https://github.com/weclaw1/slab_allocator>.
 //!
@@ -19,9 +24,12 @@ mod tests;
 mod slab;
 use slab::Slab;
 
+/// Number of blocks allocated from the buddy allocator each time a slab grows.
 const SET_SIZE: usize = 64;
+/// Minimum initial heap size (32 KiB) and granularity required by [`Heap::new`].
 const MIN_HEAP_SIZE: usize = 0x8000;
 
+/// Selects which underlying allocator handles a given [`Layout`].
 enum HeapAllocator {
     Slab64Bytes,
     Slab128Bytes,
@@ -33,12 +41,20 @@ enum HeapAllocator {
     BuddyAllocator,
 }
 
-/// Error type for allocation failure.
+/// Error type returned when an allocation fails (for example, out of memory).
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct AllocError;
 
-/// A fixed size heap backed by multiple slabs with blocks of different sizes.
-/// Allocations over 4096 bytes are served by linked list allocator.
+/// A heap allocator backed by seven fixed-block-size slabs (`64`..=`4096`
+/// bytes) and a [`buddy_system_allocator::Heap<32>`].
+///
+/// Requests up to `4096` bytes are served by the smallest slab whose block size
+/// accommodates the layout; requests larger than `4096` bytes are forwarded
+/// directly to [`buddy_system_allocator::Heap<32>`]. Additional memory regions
+/// can be added at runtime via [`Heap::add_memory`].
+///
+/// `Heap` is not internally synchronized and requires `&mut self` for
+/// allocations and deallocations.
 pub struct Heap {
     slab_64_bytes: Slab<64>,
     slab_128_bytes: Slab<128>,
@@ -51,13 +67,24 @@ pub struct Heap {
 }
 
 impl Heap {
-    /// Creates a new heap with the given `heap_start_addr` and `heap_size`. The start address must be valid
-    /// and the memory in the `[heap_start_addr, heap_start_addr + heap_size)` range must not be used for
-    /// anything else.
+    /// Creates a new heap with the given `heap_start_addr` and `heap_size`.
+    ///
+    /// All slabs start empty and the initial `[heap_start_addr, heap_start_addr + heap_size)`
+    /// range is managed by the backing buddy allocator until requested by slabs or
+    /// large allocations.
     ///
     /// # Safety
-    /// This function is unsafe because it can cause undefined behavior if the
-    /// given address is invalid.
+    ///
+    /// - `heap_start_addr` must be valid, writable, and unused by anything else
+    ///   for the entire `[heap_start_addr, heap_start_addr + heap_size)` range.
+    /// - `heap_start_addr + heap_size` must not overflow `usize`.
+    /// - The memory region must outlive the returned `Heap` and any active
+    ///   allocations obtained from it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `heap_start_addr` is not `4096`-byte aligned, `heap_size < 0x8000`,
+    /// or `heap_size` is not a multiple of `0x8000`.
     pub unsafe fn new(heap_start_addr: usize, heap_size: usize) -> Heap {
         assert!(
             heap_start_addr % 4096 == 0,
@@ -87,13 +114,22 @@ impl Heap {
         }
     }
 
-    /// Adds memory to the heap. The start address must be valid
-    /// and the memory in the `[mem_start_addr, mem_start_addr + heap_size)` range must not be used for
-    /// anything else.
+    /// Adds memory to the backing buddy allocator.
+    ///
+    /// The `[heap_start_addr, heap_start_addr + heap_size)` range may be
+    /// non-contiguous with previously registered heap regions.
     ///
     /// # Safety
-    /// This function is unsafe because it can cause undefined behavior if the
-    /// given address is invalid.
+    ///
+    /// - `heap_start_addr` must be valid, writable, unused by anything else,
+    ///   and must not overlap with regions already managed by this `Heap`.
+    /// - `heap_start_addr + heap_size` must not overflow `usize`.
+    /// - The memory region must outlive this `Heap` and any active allocations
+    ///   obtained from it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `heap_start_addr` or `heap_size` is not `4096`-byte aligned.
     pub unsafe fn add_memory(&mut self, heap_start_addr: usize, heap_size: usize) {
         assert!(
             heap_start_addr % 4096 == 0,
@@ -107,14 +143,14 @@ impl Heap {
             .add_to_heap(heap_start_addr, heap_start_addr + heap_size);
     }
 
-    /// Adds memory to the heap. The start address must be valid
-    /// and the memory in the `[mem_start_addr, mem_start_addr + heap_size)` range must not be used for
-    /// anything else.
-    /// In case of linked list allocator the memory can only be extended.
+    /// Unused internal helper to grow a specific slab or the buddy allocator
+    /// with `[mem_start_addr, mem_start_addr + mem_size)`.
     ///
     /// # Safety
-    /// This function is unsafe because it can cause undefined behavior if the
-    /// given address is invalid.
+    ///
+    /// The caller must ensure `[mem_start_addr, mem_start_addr + mem_size)` is
+    /// valid, exclusive, properly aligned for the target allocator, and does
+    /// not overlap existing heap memory.
     unsafe fn _grow(&mut self, mem_start_addr: usize, mem_size: usize, slab: HeapAllocator) {
         match slab {
             HeapAllocator::Slab64Bytes => self.slab_64_bytes.grow(mem_start_addr, mem_size),
@@ -130,10 +166,24 @@ impl Heap {
         }
     }
 
-    /// Allocates a chunk of the given size with the given alignment. Returns a pointer to the
-    /// beginning of that chunk if it was successful. Else it returns `Err`.
-    /// This function finds the slab of lowest size which can still accommodate the given chunk.
-    /// The runtime is in `O(1)` for chunks of size <= 4096, and `O(n)` when chunk size is > 4096,
+    /// Allocates a memory block satisfying `layout`, returning its starting
+    /// address on success.
+    ///
+    /// For `layout.size() <= 4096`, selects the smallest slab whose block size
+    /// is at least `max(layout.size(), layout.align())` (capped at `4096` bytes;
+    /// note that if `layout.size() <= 4096` and `layout.align() > 4096`, current
+    /// routing selects `Slab4096Bytes`, whose chunks are only `4096`-byte aligned).
+    /// For `layout.size() > 4096`, delegates to [`buddy_system_allocator::Heap<32>`].
+    ///
+    /// Time complexity is `O(1)` when the target slab has a free block, and
+    /// bounded `O(1)` on slab refill (`SET_SIZE = 64`) or buddy allocation
+    /// (constant `ORDER = 32`).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(AllocError)` if the heap cannot satisfy the request (including
+    /// when a slab refill cannot obtain `64 * BLK_SIZE` contiguous bytes from the
+    /// buddy allocator).
     pub fn allocate(&mut self, layout: Layout) -> Result<usize, AllocError> {
         match Heap::layout_to_allocator(&layout) {
             HeapAllocator::Slab64Bytes => self
@@ -165,17 +215,26 @@ impl Heap {
         }
     }
 
-    /// Frees the given allocation. `ptr` must be a pointer returned
-    /// by a call to the `allocate` function with identical size and alignment. Undefined
-    /// behavior may occur for invalid arguments, thus this function is unsafe.
+    /// Frees a previously allocated block at `ptr`.
     ///
-    /// This function finds the slab which contains address of `ptr` and adds the blocks beginning
-    /// with `ptr` address to the list of free blocks.
-    /// This operation is in `O(1)` for blocks <= 4096 bytes and `O(n)` for blocks > 4096 bytes.
+    /// Routes the deallocation strictly according to `layout` via
+    /// `Heap::layout_to_allocator`: blocks routed to a slab are pushed back
+    /// onto that slab's free list in `O(1)` time (and are not returned to the
+    /// buddy allocator), while blocks routed to the buddy allocator are freed
+    /// with buddy coalescing (which scans the free list of the corresponding
+    /// order, `O(k)` in the number of free blocks of that order).
     ///
     /// # Safety
-    /// This function is unsafe because it can cause undefined behavior if the
-    /// given address is invalid.
+    ///
+    /// - `ptr` must have been returned by a previous call to [`Heap::allocate`]
+    ///   on this same `Heap` and must not have already been deallocated.
+    /// - `layout` must match the exact `Layout` passed to [`Heap::allocate`];
+    ///   passing a different layout routes the pointer to the wrong allocator
+    ///   and causes undefined behavior.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `ptr == 0` when `layout` routes to the buddy allocator.
     pub unsafe fn deallocate(&mut self, ptr: usize, layout: Layout) {
         match Heap::layout_to_allocator(&layout) {
             HeapAllocator::Slab64Bytes => self.slab_64_bytes.deallocate(ptr),
@@ -191,8 +250,13 @@ impl Heap {
         }
     }
 
-    /// Returns bounds on the guaranteed usable size of a successful
-    /// allocation created with the specified `layout`.
+    /// Returns bounds `(min, max)` on the usable size of a successful
+    /// allocation created with `layout`.
+    ///
+    /// For slab-routed layouts, returns `(layout.size(), BLK_SIZE)`. For
+    /// layouts routed to the buddy allocator (`size > 4096`), currently returns
+    /// `(layout.size(), layout.size())` (even though the buddy allocator
+    /// internally rounds block sizes up to a power of two).
     pub fn usable_size(&self, layout: Layout) -> (usize, usize) {
         match Heap::layout_to_allocator(&layout) {
             HeapAllocator::Slab64Bytes => (layout.size(), 64),
@@ -206,7 +270,7 @@ impl Heap {
         }
     }
 
-    /// Finds allocator to use based on layout size and alignment
+    /// Selects the allocator tier based on `layout.size()` and `layout.align()`.
     fn layout_to_allocator(layout: &Layout) -> HeapAllocator {
         if layout.size() > 4096 {
             HeapAllocator::BuddyAllocator
@@ -227,7 +291,11 @@ impl Heap {
         }
     }
 
-    /// Returns total memory size in bytes of the heap.
+    /// Returns the sum of all slab block capacities and `buddy_allocator.stats_total_bytes()`.
+    ///
+    /// Note that because slabs allocate their backing chunks from
+    /// `buddy_allocator` (whose `stats_total_bytes()` does not decrease),
+    /// memory transferred to slabs is counted twice in this total.
     pub fn total_bytes(&self) -> usize {
         self.slab_64_bytes.total_blocks() * 64
             + self.slab_128_bytes.total_blocks() * 128
@@ -239,7 +307,10 @@ impl Heap {
             + self.buddy_allocator.stats_total_bytes()
     }
 
-    /// Returns allocated memory size in bytes.
+    /// Returns the sum of allocated slab block bytes and `buddy_allocator.stats_alloc_actual()`.
+    ///
+    /// Note that `stats_alloc_actual()` already includes the entire `64 * BLK_SIZE`
+    /// chunks granted to slabs, so slab allocations are counted twice here.
     pub fn used_bytes(&self) -> usize {
         self.slab_64_bytes.used_blocks() * 64
             + self.slab_128_bytes.used_blocks() * 128
@@ -251,7 +322,12 @@ impl Heap {
             + self.buddy_allocator.stats_alloc_actual()
     }
 
-    /// Returns available memory size in bytes.
+    /// Returns available memory size in bytes (`self.total_bytes() - self.used_bytes()`).
+    ///
+    /// Because the double-counted slab chunk totals appear in both
+    /// [`Heap::total_bytes`] and [`Heap::used_bytes`], they cancel out here,
+    /// yielding the actual total free bytes across all slab free lists and the
+    /// buddy allocator.
     pub fn available_bytes(&self) -> usize {
         self.total_bytes() - self.used_bytes()
     }
