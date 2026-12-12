@@ -333,3 +333,76 @@ fn heap_backing_survives_stack_clobber() {
         big_heap.deallocate(big_buddy_ptr_2, buddy_8192_layout);
     }
 }
+
+#[test]
+fn over_aligned_small_allocations_route_to_buddy() {
+    let mut heap = new_big_heap();
+
+    let slab_boundary = Layout::from_size_align(64, 4096).unwrap();
+    assert_eq!(heap.usable_size(slab_boundary), (64, 4096));
+
+    let layouts = [
+        Layout::from_size_align(64, 8192).unwrap(),
+        Layout::from_size_align(128, 16384).unwrap(),
+        Layout::from_size_align(4096, 8192).unwrap(),
+    ];
+
+    for layout in layouts {
+        assert_eq!(heap.usable_size(layout), (layout.size(), layout.size()));
+
+        let mut addrs = [0usize; 4];
+        for i in 0..addrs.len() {
+            let addr = heap.allocate(layout).unwrap();
+            assert_valid_alloc(&heap, addr, layout);
+            for &prev in &addrs[..i] {
+                assert!(
+                    prev + layout.size() <= addr || addr + layout.size() <= prev,
+                    "blocks {prev:#x} and {addr:#x} overlap"
+                );
+            }
+            unsafe {
+                *(addr as *mut usize) = (i + 1) * 0x1010_2020;
+                *((addr + layout.size() - 1) as *mut u8) = (i + 1) as u8;
+            }
+            addrs[i] = addr;
+        }
+
+        for (i, &addr) in addrs.iter().enumerate() {
+            unsafe {
+                assert_eq!(*(addr as *const usize), (i + 1) * 0x1010_2020);
+                assert_eq!(*((addr + layout.size() - 1) as *const u8), (i + 1) as u8);
+                heap.deallocate(addr, layout);
+            }
+        }
+
+        let reused = heap.allocate(layout).unwrap();
+        assert_valid_alloc(&heap, reused, layout);
+        unsafe {
+            *(reused as *mut usize) = 0x55aa_55aa;
+            assert_eq!(*(reused as *const usize), 0x55aa_55aa);
+            heap.deallocate(reused, layout);
+        }
+    }
+}
+
+#[test]
+fn over_aligned_edge_cases() {
+    let mut heap = new_big_heap();
+
+    let zero_over_aligned = Layout::from_size_align(0, 8192).unwrap();
+    assert_eq!(heap.usable_size(zero_over_aligned), (0, 0));
+    let ptr = heap.allocate(zero_over_aligned).unwrap();
+    assert_valid_alloc(&heap, ptr, zero_over_aligned);
+    unsafe {
+        heap.deallocate(ptr, zero_over_aligned);
+    }
+
+    let too_large_align = Layout::from_size_align(64, BIG_HEAP_SIZE.next_power_of_two()).unwrap();
+    assert!(heap.allocate(too_large_align).is_err());
+
+    #[cfg(target_pointer_width = "64")]
+    {
+        let exceed_order = Layout::from_size_align(64, 1usize << 32).unwrap();
+        assert!(heap.allocate(exceed_order).is_err());
+    }
+}

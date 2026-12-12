@@ -1,7 +1,7 @@
 //! Slab allocator for `no_std` systems. It uses multiple fixed-size slabs with
 //! blocks of different sizes (`64` to `4096` bytes) and a
-//! [buddy_system_allocator] for slab refills and blocks larger than `4096`
-//! bytes.
+//! [buddy_system_allocator] for slab refills, blocks larger than `4096` bytes,
+//! and requests with alignment greater than `4096` bytes.
 //!
 //! All slabs start empty and lazily allocate `64 * BLK_SIZE` bytes from the
 //! backing [`buddy_system_allocator::Heap<32>`] on demand. [`Heap`] provides
@@ -48,9 +48,10 @@ pub struct AllocError;
 /// A heap allocator backed by seven fixed-block-size slabs (`64`..=`4096`
 /// bytes) and a [`buddy_system_allocator::Heap<32>`].
 ///
-/// Requests up to `4096` bytes are served by the smallest slab whose block size
-/// accommodates the layout; requests larger than `4096` bytes are forwarded
-/// directly to [`buddy_system_allocator::Heap<32>`]. Additional memory regions
+/// Requests with both size and alignment up to `4096` bytes are served by the
+/// smallest slab whose block size accommodates the layout; requests with size
+/// or alignment greater than `4096` bytes are forwarded directly to
+/// [`buddy_system_allocator::Heap<32>`]. Additional memory regions
 /// can be added at runtime via [`Heap::add_memory`].
 ///
 /// `Heap` is not internally synchronized and requires `&mut self` for
@@ -169,11 +170,10 @@ impl Heap {
     /// Allocates a memory block satisfying `layout`, returning its starting
     /// address on success.
     ///
-    /// For `layout.size() <= 4096`, selects the smallest slab whose block size
-    /// is at least `max(layout.size(), layout.align())` (capped at `4096` bytes;
-    /// note that if `layout.size() <= 4096` and `layout.align() > 4096`, current
-    /// routing selects `Slab4096Bytes`, whose chunks are only `4096`-byte aligned).
-    /// For `layout.size() > 4096`, delegates to [`buddy_system_allocator::Heap<32>`].
+    /// When `max(layout.size(), layout.align()) <= 4096`, selects the smallest
+    /// slab whose block size is at least `max(layout.size(), layout.align())`.
+    /// Otherwise (`layout.size() > 4096 || layout.align() > 4096`), delegates
+    /// to [`buddy_system_allocator::Heap<32>`].
     ///
     /// Time complexity is `O(1)` when the target slab has a free block, and
     /// bounded `O(1)` on slab refill (`SET_SIZE = 64`) or buddy allocation
@@ -254,9 +254,9 @@ impl Heap {
     /// allocation created with `layout`.
     ///
     /// For slab-routed layouts, returns `(layout.size(), BLK_SIZE)`. For
-    /// layouts routed to the buddy allocator (`size > 4096`), currently returns
-    /// `(layout.size(), layout.size())` (even though the buddy allocator
-    /// internally rounds block sizes up to a power of two).
+    /// layouts routed to the buddy allocator (`size > 4096 || align > 4096`),
+    /// currently returns `(layout.size(), layout.size())` (even though the
+    /// buddy allocator internally rounds block sizes up to a power of two).
     pub fn usable_size(&self, layout: Layout) -> (usize, usize) {
         match Heap::layout_to_allocator(&layout) {
             HeapAllocator::Slab64Bytes => (layout.size(), 64),
@@ -272,22 +272,15 @@ impl Heap {
 
     /// Selects the allocator tier based on `layout.size()` and `layout.align()`.
     fn layout_to_allocator(layout: &Layout) -> HeapAllocator {
-        if layout.size() > 4096 {
-            HeapAllocator::BuddyAllocator
-        } else if layout.size() <= 64 && layout.align() <= 64 {
-            HeapAllocator::Slab64Bytes
-        } else if layout.size() <= 128 && layout.align() <= 128 {
-            HeapAllocator::Slab128Bytes
-        } else if layout.size() <= 256 && layout.align() <= 256 {
-            HeapAllocator::Slab256Bytes
-        } else if layout.size() <= 512 && layout.align() <= 512 {
-            HeapAllocator::Slab512Bytes
-        } else if layout.size() <= 1024 && layout.align() <= 1024 {
-            HeapAllocator::Slab1024Bytes
-        } else if layout.size() <= 2048 && layout.align() <= 2048 {
-            HeapAllocator::Slab2048Bytes
-        } else {
-            HeapAllocator::Slab4096Bytes
+        match layout.size().max(layout.align()) {
+            0..=64 => HeapAllocator::Slab64Bytes,
+            65..=128 => HeapAllocator::Slab128Bytes,
+            129..=256 => HeapAllocator::Slab256Bytes,
+            257..=512 => HeapAllocator::Slab512Bytes,
+            513..=1024 => HeapAllocator::Slab1024Bytes,
+            1025..=2048 => HeapAllocator::Slab2048Bytes,
+            2049..=4096 => HeapAllocator::Slab4096Bytes,
+            _ => HeapAllocator::BuddyAllocator,
         }
     }
 
