@@ -406,3 +406,64 @@ fn over_aligned_edge_cases() {
         assert!(heap.allocate(exceed_order).is_err());
     }
 }
+
+#[test]
+fn heap_memory_stats_and_add_memory() {
+    // Declare `extra` before `heap` so `heap` is dropped before `extra` is freed.
+    let extra = BackingBuffer::new(HEAP_SIZE);
+    let mut heap = new_big_heap();
+
+    assert_eq!(heap.total_bytes(), BIG_HEAP_SIZE);
+    assert_eq!(heap.used_bytes(), 0);
+    assert_eq!(heap.available_bytes(), BIG_HEAP_SIZE);
+
+    let small_layout = Layout::from_size_align(16, 8).unwrap();
+    let slab_4096_layout = Layout::from_size_align(4096, 8).unwrap();
+    let buddy_large_layout = Layout::from_size_align(6000, 8).unwrap();
+    let buddy_aligned_layout = Layout::from_size_align(64, 8192).unwrap();
+
+    let s1 = heap.allocate(small_layout).unwrap();
+    assert_eq!(heap.total_bytes(), BIG_HEAP_SIZE);
+    assert_eq!(heap.used_bytes(), 64);
+    assert_eq!(heap.available_bytes(), BIG_HEAP_SIZE - 64);
+
+    let s2 = heap.allocate(small_layout).unwrap();
+    let p4k = heap.allocate(slab_4096_layout).unwrap();
+    assert_eq!(heap.total_bytes(), BIG_HEAP_SIZE);
+    assert_eq!(heap.used_bytes(), 128 + 4096);
+    assert_eq!(heap.available_bytes(), BIG_HEAP_SIZE - (128 + 4096));
+
+    let b1 = heap.allocate(buddy_large_layout).unwrap();
+    let b2 = heap.allocate(buddy_aligned_layout).unwrap();
+    assert_eq!(heap.total_bytes(), BIG_HEAP_SIZE);
+    assert_eq!(heap.used_bytes(), 128 + 4096 + 8192 + 8192);
+    assert_eq!(heap.available_bytes(), BIG_HEAP_SIZE - heap.used_bytes());
+
+    unsafe {
+        heap.deallocate(s1, small_layout);
+    }
+    assert_eq!(heap.used_bytes(), 64 + 4096 + 8192 + 8192);
+    assert_eq!(heap.available_bytes(), BIG_HEAP_SIZE - heap.used_bytes());
+
+    unsafe {
+        heap.deallocate(b1, buddy_large_layout);
+    }
+    assert_eq!(heap.used_bytes(), 64 + 4096 + 8192);
+    assert_eq!(heap.available_bytes(), BIG_HEAP_SIZE - heap.used_bytes());
+
+    unsafe {
+        heap.deallocate(s2, small_layout);
+        heap.deallocate(p4k, slab_4096_layout);
+        heap.deallocate(b2, buddy_aligned_layout);
+    }
+    assert_eq!(heap.total_bytes(), BIG_HEAP_SIZE);
+    assert_eq!(heap.used_bytes(), 0);
+    assert_eq!(heap.available_bytes(), BIG_HEAP_SIZE);
+
+    unsafe {
+        heap.add_memory(extra.start_addr(), extra.size());
+    }
+    assert_eq!(heap.total_bytes(), BIG_HEAP_SIZE + HEAP_SIZE);
+    assert_eq!(heap.used_bytes(), 0);
+    assert_eq!(heap.available_bytes(), BIG_HEAP_SIZE + HEAP_SIZE);
+}

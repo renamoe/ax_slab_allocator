@@ -11,7 +11,6 @@ use super::{AllocError, SET_SIZE};
 /// aligned chunks from the buddy allocator yield `BLK_SIZE`-aligned blocks.
 pub struct Slab<const BLK_SIZE: usize> {
     free_block_list: FreeBlockList<BLK_SIZE>,
-    total_blocks: usize,
 }
 
 impl<const BLK_SIZE: usize> Slab<BLK_SIZE> {
@@ -30,18 +29,12 @@ impl<const BLK_SIZE: usize> Slab<BLK_SIZE> {
         let num_of_blocks = slab_size / BLK_SIZE;
         Slab {
             free_block_list: FreeBlockList::new(start_addr, BLK_SIZE, num_of_blocks),
-            total_blocks: num_of_blocks,
         }
     }
 
-    /// Returns the total number of blocks currently owned by this slab.
-    pub fn total_blocks(&self) -> usize {
-        self.total_blocks
-    }
-
-    /// Returns the number of blocks currently allocated from this slab.
-    pub fn used_blocks(&self) -> usize {
-        self.total_blocks - self.free_block_list.len()
+    /// Returns the number of free blocks currently cached in this slab.
+    pub fn free_blocks(&self) -> usize {
+        self.free_block_list.len()
     }
 
     /// Splits `[start_addr, start_addr + slab_size)` into `slab_size / BLK_SIZE`
@@ -53,7 +46,6 @@ impl<const BLK_SIZE: usize> Slab<BLK_SIZE> {
     /// memory aligned for [`FreeBlock`] and outliving this slab.
     pub unsafe fn grow(&mut self, start_addr: usize, slab_size: usize) {
         let num_of_blocks = slab_size / BLK_SIZE;
-        self.total_blocks += num_of_blocks;
         let mut block_list = FreeBlockList::<BLK_SIZE>::new(start_addr, BLK_SIZE, num_of_blocks);
         while let Some(block) = block_list.pop() {
             self.free_block_list.push(block);

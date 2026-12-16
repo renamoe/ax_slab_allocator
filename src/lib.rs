@@ -284,43 +284,31 @@ impl Heap {
         }
     }
 
-    /// Returns the sum of all slab block capacities and `buddy_allocator.stats_total_bytes()`.
-    ///
-    /// Note that because slabs allocate their backing chunks from
-    /// `buddy_allocator` (whose `stats_total_bytes()` does not decrease),
-    /// memory transferred to slabs is counted twice in this total.
+    /// Returns the total size of memory managed by this heap in bytes.
     pub fn total_bytes(&self) -> usize {
-        self.slab_64_bytes.total_blocks() * 64
-            + self.slab_128_bytes.total_blocks() * 128
-            + self.slab_256_bytes.total_blocks() * 256
-            + self.slab_512_bytes.total_blocks() * 512
-            + self.slab_1024_bytes.total_blocks() * 1024
-            + self.slab_2048_bytes.total_blocks() * 2048
-            + self.slab_4096_bytes.total_blocks() * 4096
-            + self.buddy_allocator.stats_total_bytes()
+        self.buddy_allocator.stats_total_bytes()
     }
 
-    /// Returns the sum of allocated slab block bytes and `buddy_allocator.stats_alloc_actual()`.
+    /// Returns the number of allocated bytes currently in use.
     ///
-    /// Note that `stats_alloc_actual()` already includes the entire `64 * BLK_SIZE`
-    /// chunks granted to slabs, so slab allocations are counted twice here.
+    /// Slab-routed allocations are counted by their slab block size (`BLK_SIZE`),
+    /// while buddy-routed allocations are counted by the power-of-two block size
+    /// allocated from `buddy_allocator`. Free blocks cached in slab free lists
+    /// are excluded.
     pub fn used_bytes(&self) -> usize {
-        self.slab_64_bytes.used_blocks() * 64
-            + self.slab_128_bytes.used_blocks() * 128
-            + self.slab_256_bytes.used_blocks() * 256
-            + self.slab_512_bytes.used_blocks() * 512
-            + self.slab_1024_bytes.used_blocks() * 1024
-            + self.slab_2048_bytes.used_blocks() * 2048
-            + self.slab_4096_bytes.used_blocks() * 4096
-            + self.buddy_allocator.stats_alloc_actual()
+        let slab_free_bytes = self.slab_64_bytes.free_blocks() * 64
+            + self.slab_128_bytes.free_blocks() * 128
+            + self.slab_256_bytes.free_blocks() * 256
+            + self.slab_512_bytes.free_blocks() * 512
+            + self.slab_1024_bytes.free_blocks() * 1024
+            + self.slab_2048_bytes.free_blocks() * 2048
+            + self.slab_4096_bytes.free_blocks() * 4096;
+        self.buddy_allocator.stats_alloc_actual() - slab_free_bytes
     }
 
-    /// Returns available memory size in bytes (`self.total_bytes() - self.used_bytes()`).
-    ///
-    /// Because the double-counted slab chunk totals appear in both
-    /// [`Heap::total_bytes`] and [`Heap::used_bytes`], they cancel out here,
-    /// yielding the actual total free bytes across all slab free lists and the
-    /// buddy allocator.
+    /// Returns available memory size in bytes (`self.total_bytes() - self.used_bytes()`),
+    /// covering both unallocated buddy pool memory and free blocks cached in
+    /// slab free lists.
     pub fn available_bytes(&self) -> usize {
         self.total_bytes() - self.used_bytes()
     }
