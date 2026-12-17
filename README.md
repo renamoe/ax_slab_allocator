@@ -56,10 +56,14 @@ fn main() {
 ## 文档与开发检查
 
 - **架构原理、统计模型与已知问题/隐患分析**：请参阅 [docs/architecture.md](docs/architecture.md)。
+- **性能测试基准（Criterion 与尾延迟/碎片报告）**：请参阅 [docs/benchmark.md](docs/benchmark.md)。
 - **API 文档**：可访问 [docs.rs/ax_slab_allocator](https://docs.rs/ax_slab_allocator) 或在本地构建：
 
 ```bash
 cargo test
+cargo bench --bench report
+cargo bench --bench micro
+cargo bench --bench workloads
 RUSTDOCFLAGS="-D rustdoc::broken_intra_doc_links -D missing-docs" cargo doc --no-deps --all-features
 ```
 
