@@ -13,7 +13,7 @@
 
 - **`no_std` 支持**：仅依赖 `core` 与 `alloc::alloc::Layout`，适用于内核与裸机嵌入式环境。
 - **两级混合分配**：不超过 `4096` 字节的请求按尺寸与对齐路由到 `64 / 128 / 256 / 512 / 1024 / 2048 / 4096` 字节 Slab（`O(1)` 侵入式空闲链表）；超过 `4096` 字节的请求直接由 `buddy_system_allocator::Heap<32>` 处理。
-- **按需延迟切分**：初始化时所有 Slab 为空，耗尽时按 `64 * BLK_SIZE` 字节从底层 Buddy 池申请连续页并切分。
+- **按需延迟切分**：初始化时所有 Slab 为空，耗尽时按分级批量（`64..=2048 B` 为 `4 KiB`，`4096 B` 为 `8 KiB`）从底层 Buddy 池申请并切分；整批申请失败时自动减半降级回退，最低退至单块 `BLK_SIZE`。
 - **动态扩容与无锁设计**：支持通过 `Heap::add_memory` 追加不连续的页对齐内存区域；`Heap` 不内置锁，方便上层按需封装同步原语。
 
 ## 使用方法
@@ -57,6 +57,7 @@ fn main() {
 
 - **架构原理、统计模型与已知问题/隐患分析**：请参阅 [docs/architecture.md](docs/architecture.md)。
 - **性能测试基准（Criterion 与尾延迟/碎片报告）**：请参阅 [docs/benchmark.md](docs/benchmark.md)。
+- **优化日志与前后对比数据**：请参阅 [docs/optimizations.md](docs/optimizations.md)。
 - **API 文档**：可访问 [docs.rs/ax_slab_allocator](https://docs.rs/ax_slab_allocator) 或在本地构建：
 
 ```bash

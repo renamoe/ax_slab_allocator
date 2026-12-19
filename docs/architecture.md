@@ -10,10 +10,10 @@
 
 | 文件 | 行数 | 职责说明 |
 | --- | --- | --- |
-| [Cargo.toml](../Cargo.toml) | 16 | 包元信息与依赖声明：`edition = "2021"`，仅依赖 `buddy_system_allocator = "0.12"`（`default-features = false`）。 |
-| [src/lib.rs](../src/lib.rs) | 315 | Crate 根模块：`#![no_std]` 声明、错误类型 `AllocError`、路由枚举 `HeapAllocator`、核心分配器 `Heap` 及对外公开 API。 |
-| [src/slab.rs](../src/slab.rs) | 158 | 内部 Slab 模块：定长块 `Slab<const BLK_SIZE: usize>`、侵入式空闲链表 `FreeBlockList<const BLK_SIZE: usize>` 与链表节点 `FreeBlock`。 |
-| [src/tests.rs](../src/tests.rs) | 469 | 单元测试模块（仅 `#[cfg(test)]` 编译）：包含 11 个测试用例，基于堆分配 RAII 容器 `TestHeap`，覆盖小块分配/释放/复用、多尺寸混合、OOM、4096/8192 字节分配、栈覆写回归、大对齐小块路由、内存统计与 `add_memory`。 |
+| [Cargo.toml](../Cargo.toml) | 31 | 包元信息、依赖与基准配置声明：`edition = "2021"`，仅依赖 `buddy_system_allocator = "0.12"`（`default-features = false`），dev-dependency 为 `criterion = "0.8"`，并注册 `micro`、`workloads`、`report` 三个 benchmark。 |
+| [src/lib.rs](../src/lib.rs) | 317 | Crate 根模块：`#![no_std]` 声明、错误类型 `AllocError`、路由枚举 `HeapAllocator`、核心分配器 `Heap` 及对外公开 API。 |
+| [src/slab.rs](../src/slab.rs) | 204 | 内部 Slab 模块：定长块 `Slab<const BLK_SIZE: usize, const REFILL_BLOCKS: usize>`（含分级批量扩容与自动减半降级回退）、侵入式空闲链表 `FreeBlockList<const BLK_SIZE: usize>` 与链表节点 `FreeBlock`。 |
+| [src/tests.rs](../src/tests.rs) | 624 | 单元测试模块（仅 `#[cfg(test)]` 编译）：包含 14 个测试用例，基于堆分配 RAII 容器 `TestHeap`，覆盖小块分配/释放/复用、多尺寸混合、OOM、4096/8192 字节分配、栈覆写回归、大对齐小块路由、内存统计与 `add_memory`，以及紧缺堆 7 档覆盖与降级回退测试。 |
 | [.github/workflows/ci.yml](../.github/workflows/ci.yml) | 55 | GitHub Actions CI：多目标检查（`x86_64-unknown-linux-gnu`、`x86_64-unknown-none`、`riscv64gc-unknown-none-elf`、`aarch64-unknown-none-softfloat`），含 `fmt`、`clippy`、`test` 与严格 `rustdoc` 构建。 |
 
 ### 1.2 版本演进（`0.3.1` → `0.4.0`）
@@ -28,7 +28,8 @@
    - 统一修正 `src/lib.rs`、`src/slab.rs` 中的 Rustdoc 注释；
    - 将 `src/tests.rs` 中的测试堆从局部栈数组重构为堆分配 RAII `TestHeap`，消除栈悬垂指针 UB；
    - 修复 `Heap::layout_to_allocator` 对 `size <= 4096 && align > 4096` 请求的路由漏洞，改按 `size.max(align)` 分档并转交 `BuddyAllocator`；
-   - 修复 `Heap::total_bytes()` 与 `Heap::used_bytes()` 的双重计数问题，移除冗余 `Slab::total_blocks` 字段并改由 `Slab::free_blocks()` 计算。
+   - 修复 `Heap::total_bytes()` 与 `Heap::used_bytes()` 的双重计数问题，移除冗余 `Slab::total_blocks` 字段并改由 `Slab::free_blocks()` 计算；
+   - 将统一的 `SET_SIZE = 64` 替换为按档位分级的 `REFILL_BLOCKS`（`64..=2048 B` 为 `4 KiB`，`4096 B` 为 `8 KiB`），并引入 `#[cold] #[inline(never)] fn refill` 自动减半降级回退（最低单块 `BLK_SIZE`）与单遍 `Slab::grow`，详见 [优化日志](optimizations.md)。
 
 ---
 
@@ -46,13 +47,13 @@ flowchart LR
 
     subgraph Heap["ax_slab_allocator::Heap"]
         R["layout_to_allocator(&layout)"]
-        S64["Slab<64>"]
-        S128["Slab<128>"]
-        S256["Slab<256>"]
-        S512["Slab<512>"]
-        S1024["Slab<1024>"]
-        S2048["Slab<2048>"]
-        S4096["Slab<4096>"]
+        S64["Slab<64, 64>"]
+        S128["Slab<128, 32>"]
+        S256["Slab<256, 16>"]
+        S512["Slab<512, 8>"]
+        S1024["Slab<1024, 4>"]
+        S2048["Slab<2048, 2>"]
+        S4096["Slab<4096, 2>"]
         Buddy["buddy_system_allocator::Heap<32>"]
     end
 
@@ -67,13 +68,13 @@ flowchart LR
     R -->|"max(size, align) <= 4096"| S4096
     R -->|"size > 4096 || align > 4096"| Buddy
 
-    S64 -.->|"按需申请 4 KiB"| Buddy
-    S128 -.->|"按需申请 8 KiB"| Buddy
-    S256 -.->|"按需申请 16 KiB"| Buddy
-    S512 -.->|"按需申请 32 KiB"| Buddy
-    S1024 -.->|"按需申请 64 KiB"| Buddy
-    S2048 -.->|"按需申请 128 KiB"| Buddy
-    S4096 -.->|"按需申请 256 KiB"| Buddy
+    S64 -.->|"按需申请 4 KiB (失败减半)"| Buddy
+    S128 -.->|"按需申请 4 KiB (失败减半)"| Buddy
+    S256 -.->|"按需申请 4 KiB (失败减半)"| Buddy
+    S512 -.->|"按需申请 4 KiB (失败减半)"| Buddy
+    S1024 -.->|"按需申请 4 KiB (失败减半)"| Buddy
+    S2048 -.->|"按需申请 4 KiB (失败减半)"| Buddy
+    S4096 -.->|"按需申请 8 KiB (失败减半)"| Buddy
     M --> Buddy
 ```
 
@@ -82,8 +83,9 @@ flowchart LR
 1. **所有初始内存统一托管给 Buddy 池**：
    - `Heap::new` 创建的 7 个 `Slab` 实例全部通过 `Slab::<BLK_SIZE>::new(0, 0)` 初始化，即初始时**没有任何预先保留给小对象的内存**。
    - 传入的整段初始内存通过 `buddy_allocator.init(heap_start_addr, heap_size)` 交给 `buddy_system_allocator::Heap<32>` 管理。
-2. **全局常量约束**：
-   - `SET_SIZE: usize = 64`：任意档位的 `Slab<BLK_SIZE>` 空闲链表耗尽时，一次性向 `buddy_allocator` 申请 `64 * BLK_SIZE` 字节，再切分成 `64` 个固定大小的块加入空闲链表。
+2. **分级扩容与全局常量约束**：
+   - 各档位通过 `Slab<const BLK_SIZE: usize, const REFILL_BLOCKS: usize>` 分级配置默认扩容批量：`64..=2048 B` 档位默认申请 `4 KiB`（1 页），`4096 B` 档位默认申请 `8 KiB`（2 页）；7 档冷启动总需求恰好为 `6 × 4 KiB + 8 KiB = 32 KiB == MIN_HEAP_SIZE`。
+   - 当整批向 `buddy_allocator` 申请失败时，自动按 `blocks >>= 1` 逐次减半降级回退，最低退至单块 `BLK_SIZE`（对齐设为 `chunk_size.min(4096)`）。
    - `MIN_HEAP_SIZE: usize = 0x8000`（32 KiB，即 8 个 4 KiB 页）：`Heap::new` 强制要求初始 `heap_size >= 0x8000` 且为 `0x8000` 的整数倍；`heap_start_addr` 必须按 `4096` 字节对齐。
    - `Heap::add_memory` 对追加内存放宽为起始地址和大小均为 `4096` 字节的整数倍。
 
@@ -107,25 +109,27 @@ match layout.size().max(layout.align()):
     _           -> BuddyAllocator
 ```
 
-各档位规格及单次向 Buddy 扩容的申请量如下：
+各档位规格及默认向 Buddy 扩容的申请量如下（申请失败时自动减半回退至最低单块 `BLK_SIZE`）：
 
-| 路由档位 | 适用条件 | 块大小 (`BLK_SIZE`) | 单次扩容申请量 (`64 * BLK_SIZE`) |
+| 路由档位 | 适用条件 | 块大小 (`BLK_SIZE`) | 默认扩容批量 (`REFILL_BLOCKS * BLK_SIZE`) |
 | --- | --- | --- | --- |
-| `Slab64Bytes` | `size <= 64 && align <= 64` | 64 B | 4 KiB (1 页) |
-| `Slab128Bytes` | `size <= 128 && align <= 128` | 128 B | 8 KiB (2 页) |
-| `Slab256Bytes` | `size <= 256 && align <= 256` | 256 B | 16 KiB (4 页) |
-| `Slab512Bytes` | `size <= 512 && align <= 512` | 512 B | 32 KiB (8 页，等于 `MIN_HEAP_SIZE`) |
-| `Slab1024Bytes` | `size <= 1024 && align <= 1024` | 1024 B | 64 KiB (16 页) |
-| `Slab2048Bytes` | `size <= 2048 && align <= 2048` | 2048 B | 128 KiB (32 页) |
-| `Slab4096Bytes` | `size <= 4096 && align <= 4096`（`max > 2048`） | 4096 B | 256 KiB (64 页) |
+| `Slab64Bytes` | `size <= 64 && align <= 64` | 64 B | 4 KiB（`64 × 64 B`，1 页） |
+| `Slab128Bytes` | `size <= 128 && align <= 128` | 128 B | 4 KiB（`32 × 128 B`，1 页） |
+| `Slab256Bytes` | `size <= 256 && align <= 256` | 256 B | 4 KiB（`16 × 256 B`，1 页） |
+| `Slab512Bytes` | `size <= 512 && align <= 512` | 512 B | 4 KiB（`8 × 512 B`，1 页） |
+| `Slab1024Bytes` | `size <= 1024 && align <= 1024` | 1024 B | 4 KiB（`4 × 1024 B`，1 页） |
+| `Slab2048Bytes` | `size <= 2048 && align <= 2048` | 2048 B | 4 KiB（`2 × 2048 B`，1 页） |
+| `Slab4096Bytes` | `size <= 4096 && align <= 4096`（`max > 2048`） | 4096 B | 8 KiB（`2 × 4096 B`，2 页） |
 | `BuddyAllocator` | `size > 4096 || align > 4096` | 按 2 的幂向上对齐 | 由 Buddy 池直接拆分 |
 
 **路由逻辑的隐含契约**：
-- 对于 `size <= 4096` 且 `align <= 4096` 的情况，路由出的 `Slab<BLK_SIZE>` 满足 `BLK_SIZE >= max(size, align)`。由于 `BLK_SIZE` 为 2 的幂次且整除 `4096`，只要 Slab 从 Buddy 申请到的基址满足 `4096` 对齐，切分出来的第 `i` 个块地址 `start_addr + i * BLK_SIZE` 也必然满足 `BLK_SIZE` 对齐，从而保证满足 `layout.align()`。
+- 对于 `size <= 4096` 且 `align <= 4096` 的情况，路由出的 `Slab<BLK_SIZE, REFILL_BLOCKS>` 满足 `BLK_SIZE >= max(size, align)`。由于 `BLK_SIZE` 为 2 的幂次且整除 `4096`，扩容请求的对齐设为 `align = chunk_size.min(4096)`，对任意回退批次均满足 `BLK_SIZE <= align <= chunk_size`：
+  - 当 `chunk_size >= 4096` 时保持 `4096` 页对齐；
+  - 当回退到 `chunk_size < 4096` 时下调至 `chunk_size` 对齐，既保证切分出的第 `i` 个块地址 `start_addr + i * BLK_SIZE` 满足 `BLK_SIZE` 对齐，又防止 Buddy 按 `max(size, align)` 将小批次重新向上取整回 `4096 B`。
 - **大对齐小块路由**：当 `size <= 4096 && align > 4096` 时，`size.max(align) > 4096` 会直接命中 `_ => BuddyAllocator` 分支，由 `buddy_system_allocator` 分配按 `align` 对齐的 2 的幂次块，保证对齐语义不被破坏。
 - **零大小分配（ZST）**：若传入 `size == 0, align <= 64`，会落入 `Slab64Bytes` 并消耗一个 64 字节块；若 `size == 0, align > 4096`，则路由至 `BuddyAllocator` 并按对齐要求分配块。
 
-### 3.2 `Slab<BLK_SIZE>` 与侵入式空闲链表
+### 3.2 `Slab<BLK_SIZE, REFILL_BLOCKS>` 与侵入式空闲链表
 
 `src/slab.rs` 定义了三个核心类型：
 
@@ -140,14 +144,15 @@ match layout.size().max(layout.align()):
 2. **`FreeBlockList<const BLK_SIZE: usize>`**：
    - 维护链表长度 `len: usize` 与头指针 `head: Option<&'static mut FreeBlock>`。
    - `push` 与 `pop` 均为经典头插/头出（LIFO）操作，复杂度 `O(1)`。
-   - **地址顺序特性（两次头插引起的顺序反转）**：
-     - `FreeBlockList::new(start_addr, block_size, num_of_blocks)` 从 `i = num_of_blocks - 1` 倒序向 `0` 调用 `new_list.push(...)`，使得新建链表 `block_list` 头部是第 `0` 块（最低地址 `start_addr`）。
-     - 随后 `Slab::grow` 执行 `while let Some(block) = block_list.pop() { self.free_block_list.push(block); }`，依次弹出第 `0` 块到第 `63` 块并头插进 `self.free_block_list`。
-     - **最终结果**：`self.free_block_list` 的链表头是最末端的高地址块（`start_addr + 63 * BLK_SIZE`），首次连续分配按高地址向低地址递减发放；而释放后再分配则按 LIFO 优先复用最近释放的地址（单元测试 `reallocate_double_usize` 即验证了紧邻释放后的二次分配返回同一地址）。
+   - **地址顺序特性**：
+     - `Slab::grow(start_addr, slab_size)` 按 `i in 0..num_of_blocks` 单遍顺序直接调用 `self.free_block_list.push(...)`（移除了原有的临时链表二次搬运，减少一次遍历）。
+     - `FreeBlockList::new` 仍供 `Slab::new` 使用（倒序头插使得第 `0` 块位于链表头）。
+     - **最终结果**：扩容后 `self.free_block_list` 的链表头是最末端的高地址块（`start_addr + (num_of_blocks - 1) * BLK_SIZE`），首次连续分配按高地址向低地址递减发放；而释放后再分配则按 LIFO 优先复用最近释放的地址（单元测试 `reallocate_double_usize` 即验证了紧邻释放后的二次分配返回同一地址）。
 
-3. **`Slab::allocate` 与 `Slab::deallocate`**：
-   - **分配**：先尝试 `self.free_block_list.pop()`；若为空，构造 `Layout::from_size_align_unchecked(SET_SIZE * BLK_SIZE, 4096)` 向 `buddy` 请求连续块；成功后通过 `self.grow` 切分出 `64` 个块并立即 `pop()` 一个返回。注意参数 `_layout` 在函数体内完全未使用。
-   - **释放**：`Slab::deallocate(ptr)` 直接将 `ptr as *mut FreeBlock` 强转后 `push` 回 `self.free_block_list`。**Slab 永远不会将全空的批次内存归还给 `buddy_allocator`**。
+3. **`Slab::allocate`、`Slab::refill` 与 `Slab::deallocate`**：
+   - **快路径分配（`allocate`）**：直接尝试 `self.free_block_list.pop()`；仅当空闲链表为空时调用 `#[cold] #[inline(never)] fn refill(buddy)`，保持热路径指令紧凑。注意参数 `_layout` 在函数体内完全未使用。
+   - **冷路径扩容与减半回退（`refill`）**：在编译期通过 `const { assert!(...) }` 校验 `BLK_SIZE`（`>= size_of::<FreeBlock>()`、2 的幂、`<= 4096`）与 `REFILL_BLOCKS`（`>= 1`、2 的幂、乘积不溢出）。运行时从 `blocks = REFILL_BLOCKS` 开始构造 `Layout::from_size_align_unchecked(chunk_size, chunk_size.min(4096))` 向 `buddy` 申请；失败时 `blocks >>= 1` 逐次减半直至 `blocks == 1`。若 `blocks == 1` 成功则直接返回地址；否则调用 `self.grow` 切分并立即 `pop()` 一个返回。
+   - **释放（`deallocate`）**：直接将 `ptr as *mut FreeBlock` 强转后 `push` 回 `self.free_block_list`。**Slab 永远不会将全空的批次内存归还给 `buddy_allocator`**。
 
 ### 3.3 大块分配与 `buddy_system_allocator::Heap<32>`
 
@@ -164,7 +169,7 @@ match layout.size().max(layout.align()):
 sequenceDiagram
     participant Caller as 调用方
     participant Heap as Heap
-    participant Slab as Slab<64>
+    participant Slab as Slab<64, 64>
     participant Buddy as Buddy Heap<32>
 
     Note over Heap,Buddy: Heap::new(start, size): 所有 Slab 为空, 内存全在 Buddy 中
@@ -201,7 +206,7 @@ sequenceDiagram
 
 2. **`used_bytes(&self)`**：
    $$\text{used\_bytes} = \text{buddy}.\text{stats\_alloc\_actual}() - \sum_{k \in \{64..4096\}} (\text{slab}_k.\text{free\_blocks}() \times k)$$
-   `buddy.stats_alloc_actual()` 包含直接经由 Buddy 分配的块（按 2 的幂向上对齐）以及划拨给各 Slab 的整批扩容块；扣除各 Slab 空闲链表中尚未借出的空闲块字节 $\sum (\text{slab}_k.\text{free\_blocks}() \times k)$ 后，即为当前实际已借出的总字节数（Slab 分配按 `BLK_SIZE` 计入，Buddy 分配按实际 2 的幂块大小计入，无双重计数）。
+   `buddy.stats_alloc_actual()` 包含直接经由 Buddy 分配的块（按 2 的幂向上对齐）以及划拨给各 Slab 的扩容块；扣除各 Slab 空闲链表中尚未借出的空闲块字节 $\sum (\text{slab}_k.\text{free\_blocks}() \times k)$ 后，即为当前实际已借出的总字节数（Slab 分配按 `BLK_SIZE` 计入，Buddy 分配按实际 2 的幂块大小计入，无双重计数）。由于降级回退使用 `align = chunk_size.min(4096)` 且 `chunk_size` 为 2 的幂，Buddy 实际划拨字节严格等于 `chunk_size`（不会因对齐膨胀多算）；同时 `blocks == 1` 时直接返回而不入链表，因此 `used_bytes()` 在所有回退路径下均保持严格精确。
 
 3. **`available_bytes(&self)`**：
    $$\text{available\_bytes} = \text{total\_bytes} - \text{used\_bytes} = \sum_{k \in \{64..4096\}} (\text{slab}_k.\text{free\_blocks}() \times k) + (\text{buddy\_total} - \text{buddy\_allocated})$$
@@ -212,7 +217,7 @@ sequenceDiagram
 | 操作 | 路径 | 实际时间复杂度 | 说明 |
 | --- | --- | --- | --- |
 | `allocate` | Slab 命中 | `O(1)` | 单次链表 `pop`。 |
-| `allocate` | Slab 扩容 | `O(SET_SIZE + ORDER)` = `O(1)` | 向 Buddy 申请 1 块（最多拆分 `31` 次），固定切分并插入 `64` 个节点。 |
+| `allocate` | Slab 扩容 | `O(REFILL_BLOCKS + ORDER)` = `O(1)` | `REFILL_BLOCKS <= 64`，失败时最多尝试 `log2(REFILL_BLOCKS) + 1 <= 7` 次 Buddy 分配（每次最多拆分 `31` 次），成功后单遍切分并头插节点。 |
 | `allocate` | Buddy (`size > 4096 \|\| align > 4096`) | `O(ORDER)` = `O(1)` | `ORDER = 32` 为编译期常量，最多扫描与拆分 `31` 级链表。 |
 | `deallocate` | Slab (`size <= 4096 && align <= 4096`) | `O(1)` | 单次链表 `push`。 |
 | `deallocate` | Buddy (`size > 4096 \|\| align > 4096`) | `O(k)` / 最坏 `O(n)` | 合并伙伴时需线性遍历对应阶数 `free_list[class]` 中的空闲块，其中 `k` 为同阶空闲块数量。 |
@@ -224,27 +229,28 @@ sequenceDiagram
 
 ### 5.1 单元测试覆盖现状（`src/tests.rs`）
 
-当前共有 11 个单元测试，使用基于堆分配的 RAII 容器 `TestHeap`（`new_heap()` 为 64 KiB、`new_big_heap()` 为 640 KiB），64 位平台上运行语义如下：
+当前共有 14 个单元测试，使用基于堆分配的 RAII 容器 `TestHeap`（`new_heap()` 为 64 KiB、`new_big_heap()` 为 640 KiB），64 位平台上运行语义如下：
 
 | 测试用例 | 测试布局（64 位） | 命中分配器 | 验证内容 |
 | --- | --- | --- | --- |
 | `oom` | `HEAP_SIZE + 1`（65537 B） | `BuddyAllocator` | 超出堆容量时返回 `Err(AllocError)`。 |
-| `allocate_double_usize` | `16 B, align 8` | `Slab<64>` | 验证基本小块分配、边界与对齐后释放。 |
-| `allocate_and_free_double_usize` | `16 B, align 8` | `Slab<64>` | 验证写入魔数 `0xdeafdeadbeafbabe` 并回读后释放。 |
-| `reallocate_double_usize` | `16 B, align 8` | `Slab<64>` | 验证释放后立即再次分配返回同一地址（LIFO）。 |
-| `allocate_multiple_sizes` | `16B/8`, `24B/8`, `24B/64`, `80B/8` | `Slab<64>`, `Slab<128>` | 验证对齐影响分档（`24B, align 64` 仍入 `Slab<64>`）及多档位交错分配释放。 |
-| `allocate_one_4096_block` | `4096 B, align 8` | `Slab<4096>` | 使用 640 KiB 的 `new_big_heap()`，验证 4096 字节块分配、对齐与释放。 |
-| `allocate_multiple_4096_blocks` | `4096 B` 与 `8192 B` | `Slab<4096>`, `BuddyAllocator` | 验证多次 4096 字节分配释放与 8192 字节大块写入、回读及清理。 |
-| `heap_backing_survives_stack_clobber` | `16 B`、`4096 B`、`8192 B` | `Slab<64>`, `Slab<4096>`, `BuddyAllocator` | 写入哨兵并覆写 64 KiB 栈帧后验证数据完好及后续分配非重叠。 |
-| `over_aligned_small_allocations_route_to_buddy` | `64B/4096`, `64B/8192`, `128B/16384`, `4096B/8192` | `Slab<4096>`, `BuddyAllocator` | 校验 `4096` 对齐边界与 `align > 4096` 连续多块分配的对齐、非重叠及 `usable_size`。 |
+| `allocate_double_usize` | `16 B, align 8` | `Slab<64, 64>` | 验证基本小块分配、边界与对齐后释放。 |
+| `allocate_and_free_double_usize` | `16 B, align 8` | `Slab<64, 64>` | 验证写入魔数 `0xdeafdeadbeafbabe` 并回读后释放。 |
+| `reallocate_double_usize` | `16 B, align 8` | `Slab<64, 64>` | 验证释放后立即再次分配返回同一地址（LIFO）。 |
+| `allocate_multiple_sizes` | `16B/8`, `24B/8`, `24B/64`, `80B/8` | `Slab<64, 64>`, `Slab<128, 32>` | 验证对齐影响分档（`24B, align 64` 仍入 `Slab<64, 64>`）及多档位交错分配释放。 |
+| `allocate_one_4096_block` | `4096 B, align 8` | `Slab<4096, 2>` | 使用 640 KiB 的 `new_big_heap()`，验证 4096 字节块分配、对齐与释放。 |
+| `allocate_multiple_4096_blocks` | `4096 B` 与 `8192 B` | `Slab<4096, 2>`, `BuddyAllocator` | 验证多次 4096 字节分配释放与 8192 字节大块写入、回读及清理。 |
+| `heap_backing_survives_stack_clobber` | `16 B`、`4096 B`、`8192 B` | `Slab<64, 64>`, `Slab<4096, 2>`, `BuddyAllocator` | 写入哨兵并覆写 64 KiB 栈帧后验证数据完好及后续分配非重叠。 |
+| `over_aligned_small_allocations_route_to_buddy` | `64B/4096`, `64B/8192`, `128B/16384`, `4096B/8192` | `Slab<4096, 2>`, `BuddyAllocator` | 校验 `4096` 对齐边界与 `align > 4096` 连续多块分配的对齐、非重叠及 `usable_size`。 |
 | `over_aligned_edge_cases` | `0B/8192`, `64B/1MiB`, `64B/4GiB` | `BuddyAllocator` | 验证 ZST 大对齐分配释放，以及超出堆容量或 Buddy 最大阶数时安全返回 `Err(AllocError)`。 |
-| `heap_memory_stats_and_add_memory` | `16B/8`, `4096B/8`, `6000B/8`, `64B/8192` | `Slab<64>`, `Slab<4096>`, `BuddyAllocator` | 验证分配/释放全过程中 `total_bytes`/`used_bytes`/`available_bytes` 精确性，以及 `add_memory` 扩容统计。 |
+| `heap_memory_stats_and_add_memory` | `16B/8`, `4096B/8`, `6000B/8`, `64B/8192` | `Slab<64, 64>`, `Slab<4096, 2>`, `BuddyAllocator` | 验证分配/释放全过程中 `total_bytes`/`used_bytes`/`available_bytes` 精确性，以及 `add_memory` 扩容统计。 |
+| `tight_32k_heap_all_seven_tiers` | `64..=4096 B`（升序/降序） | 全部 7 档 Slab | 验证 `32 KiB` 最小堆在升序与降序下均能 `7/7` 通过、无重叠、哨兵值完好且 `used_bytes() == 8128`。 |
+| `slab_4096_refill_fallback_on_tight_heap` | `16384B`, `8192B`, `64B`, `4096B` | `Slab<64, 64>`, `Slab<4096, 2>`, `BuddyAllocator` | 验证 Buddy 仅剩 `4 KiB` 时 `Slab<4096, 2>` 从 `8 KiB` 降级至单块 `4 KiB` 成功，耗尽后返回 `Err(AllocError)`。 |
+| `slab_halving_fallback_down_to_single_block` | `64B/64`（依次供给 `2048/512/64 B`） | `Slab<64, 64>` | 直接验证多级减半回退直至单块及最终 OOM，并逐次校验统计精确性。 |
 
 **测试覆盖缺口**：
-- 未覆盖 `Slab<256>`、`Slab<512>`、`Slab<1024>`、`Slab<2048>`；
-- 未测试 Slab 耗尽 64 个块并触发第二次向 Buddy 扩容的场景，也未测试小块分配导致 OOM；
 - 未专门测试大块 `BuddyAllocator` 释放后的伙伴合并行为；
-- 在 32 位目标上，`base_size = 4`，`allocate_one_4096_block` 实际只测试 `2048` 字节（`Slab<2048>`），`allocate_multiple_4096_blocks` 实际只测试 `4096` 字节（`Slab<4096>`），未能覆盖 `BuddyAllocator` 大块分配路径。
+- 在 32 位目标上，`base_size = 4`，`allocate_one_4096_block` 实际只测试 `2048` 字节（`Slab<2048, 2>`），`allocate_multiple_4096_blocks` 实际只测试 `4096` 字节（`Slab<4096, 2>`），未能覆盖 `BuddyAllocator` 大块分配路径。
 
 ### 5.2 CI 流水线要求（`.github/workflows/ci.yml`）
 
@@ -260,11 +266,10 @@ sequenceDiagram
 
 ## 6. 代码评审发现：已知问题、潜在隐患与改进建议
 
-### 6.1 【容量与碎片权衡】最小堆大小与 Slab 扩容粒度不匹配
+### 6.1 【容量与碎片权衡】阶段切换内存滞留
 
-- `MIN_HEAP_SIZE = 0x8000`（32 KiB）仅能满足 `Slab<64>`（4 KiB）、`Slab<128>`（8 KiB）、`Slab<256>`（16 KiB）和 `Slab<512>`（32 KiB）的单次扩容。
-- 若一个恰好按 `MIN_HEAP_SIZE` 初始化的 32 KiB 堆尝试分配 `513` 字节（进入 `Slab<1024>`，单次需 64 KiB）、`1025` 字节（需 128 KiB）或 `2049` 字节（需 256 KiB），即便堆内完全空余也会直接 OOM。
-- 同时由于 Slab 不会向 Buddy 归还空闲批次，在先大量分配小对象后全部释放、再分配大对象的场景下，内存会被永久锁死在对应档位的 `FreeBlockList` 中。
+- ~~最小堆大小与 Slab 扩容粒度不匹配~~：**已解决**。通过按档位分级配置 `REFILL_BLOCKS`（7 档合计 `32 KiB == MIN_HEAP_SIZE`）与自动减半降级回退，最小 `32 KiB` 堆现已可在任意顺序下 `7/7` 通过，详见 [优化日志](optimizations.md)。
+- **阶段切换滞留**：由于 Slab 不会向 Buddy 归还全空的空闲批次，在先大量分配小对象后全部释放、再分配大对象的场景下，内存仍会长期滞留在对应档位的 `FreeBlockList` 中（`4 MiB` 场景下大块可用容量约为 `39.84%` / `48.44%`）。
 
 ### 6.2 【代码清理与杂项】
 
