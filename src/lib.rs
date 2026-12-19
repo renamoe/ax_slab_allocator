@@ -3,9 +3,12 @@
 //! [buddy_system_allocator] for slab refills, blocks larger than `4096` bytes,
 //! and requests with alignment greater than `4096` bytes.
 //!
-//! All slabs start empty and lazily allocate `64 * BLK_SIZE` bytes from the
-//! backing [`buddy_system_allocator::Heap<32>`] on demand. [`Heap`] provides
-//! no internal synchronization and requires `&mut self` for operations.
+//! All slabs start empty and lazily allocate tiered batches from the backing
+//! [`buddy_system_allocator::Heap<32>`] on demand (`4 KiB` for `64..=2048 B`
+//! slabs and `8 KiB` for `4096 B` slabs). When a full batch cannot be satisfied,
+//! the refill size halves repeatedly down to a single `BLK_SIZE` block.
+//! [`Heap`] provides no internal synchronization and requires `&mut self` for
+//! operations.
 //!
 //! It's based on <https://github.com/weclaw1/slab_allocator>.
 //!
@@ -24,8 +27,6 @@ mod tests;
 mod slab;
 use slab::Slab;
 
-/// Number of blocks allocated from the buddy allocator each time a slab grows.
-const SET_SIZE: usize = 64;
 /// Minimum initial heap size (32 KiB) and granularity required by [`Heap::new`].
 const MIN_HEAP_SIZE: usize = 0x8000;
 
@@ -57,13 +58,13 @@ pub struct AllocError;
 /// `Heap` is not internally synchronized and requires `&mut self` for
 /// allocations and deallocations.
 pub struct Heap {
-    slab_64_bytes: Slab<64>,
-    slab_128_bytes: Slab<128>,
-    slab_256_bytes: Slab<256>,
-    slab_512_bytes: Slab<512>,
-    slab_1024_bytes: Slab<1024>,
-    slab_2048_bytes: Slab<2048>,
-    slab_4096_bytes: Slab<4096>,
+    slab_64_bytes: Slab<64, 64>,
+    slab_128_bytes: Slab<128, 32>,
+    slab_256_bytes: Slab<256, 16>,
+    slab_512_bytes: Slab<512, 8>,
+    slab_1024_bytes: Slab<1024, 4>,
+    slab_2048_bytes: Slab<2048, 2>,
+    slab_4096_bytes: Slab<4096, 2>,
     buddy_allocator: buddy_system_allocator::Heap<32>,
 }
 
@@ -100,13 +101,13 @@ impl Heap {
             "Heap size should be a multiple of minimum heap size"
         );
         Heap {
-            slab_64_bytes: Slab::<64>::new(0, 0),
-            slab_128_bytes: Slab::<128>::new(0, 0),
-            slab_256_bytes: Slab::<256>::new(0, 0),
-            slab_512_bytes: Slab::<512>::new(0, 0),
-            slab_1024_bytes: Slab::<1024>::new(0, 0),
-            slab_2048_bytes: Slab::<2048>::new(0, 0),
-            slab_4096_bytes: Slab::<4096>::new(0, 0),
+            slab_64_bytes: Slab::<64, 64>::new(0, 0),
+            slab_128_bytes: Slab::<128, 32>::new(0, 0),
+            slab_256_bytes: Slab::<256, 16>::new(0, 0),
+            slab_512_bytes: Slab::<512, 8>::new(0, 0),
+            slab_1024_bytes: Slab::<1024, 4>::new(0, 0),
+            slab_2048_bytes: Slab::<2048, 2>::new(0, 0),
+            slab_4096_bytes: Slab::<4096, 2>::new(0, 0),
             buddy_allocator: {
                 let mut buddy = buddy_system_allocator::Heap::<32>::new();
                 buddy.init(heap_start_addr, heap_size);
@@ -176,13 +177,14 @@ impl Heap {
     /// to [`buddy_system_allocator::Heap<32>`].
     ///
     /// Time complexity is `O(1)` when the target slab has a free block, and
-    /// bounded `O(1)` on slab refill (`SET_SIZE = 64`) or buddy allocation
+    /// bounded `O(1)` on slab refill (tiered `4 KiB` / `8 KiB` batches with
+    /// halving fallback down to a single `BLK_SIZE` block) or buddy allocation
     /// (constant `ORDER = 32`).
     ///
     /// # Errors
     ///
     /// Returns `Err(AllocError)` if the heap cannot satisfy the request (including
-    /// when a slab refill cannot obtain `64 * BLK_SIZE` contiguous bytes from the
+    /// when a slab refill cannot obtain even a single `BLK_SIZE` block from the
     /// buddy allocator).
     pub fn allocate(&mut self, layout: Layout) -> Result<usize, AllocError> {
         match Heap::layout_to_allocator(&layout) {

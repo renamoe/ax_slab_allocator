@@ -467,3 +467,158 @@ fn heap_memory_stats_and_add_memory() {
     assert_eq!(heap.used_bytes(), 0);
     assert_eq!(heap.available_bytes(), BIG_HEAP_SIZE + HEAP_SIZE);
 }
+
+#[test]
+fn tight_32k_heap_all_seven_tiers() {
+    const ASC: [usize; 7] = [64, 128, 256, 512, 1024, 2048, 4096];
+    const DESC: [usize; 7] = [4096, 2048, 1024, 512, 256, 128, 64];
+
+    for tiers in [ASC, DESC] {
+        let mut heap = TestHeap::new(MIN_HEAP_SIZE);
+        let mut live = [(0usize, 0usize, Layout::from_size_align(64, 8).unwrap()); 7];
+
+        for (i, &size) in tiers.iter().enumerate() {
+            let layout = Layout::from_size_align(size, size).unwrap();
+            let addr = heap.allocate(layout).unwrap();
+            assert_valid_alloc(&heap, addr, layout);
+
+            for &(prev_addr, prev_size, _) in &live[..i] {
+                assert!(
+                    prev_addr + prev_size <= addr || addr + size <= prev_addr,
+                    "tier {size} block {addr:#x} overlaps {prev_addr:#x} (size {prev_size})"
+                );
+            }
+
+            let sentinel = 0xA5A5_0000_0000_0000usize | size;
+            unsafe {
+                *(addr as *mut usize) = sentinel;
+                *((addr + size - 1) as *mut u8) = (i + 1) as u8;
+            }
+            live[i] = (addr, size, layout);
+        }
+
+        assert_eq!(heap.used_bytes(), 64 + 128 + 256 + 512 + 1024 + 2048 + 4096);
+        assert_eq!(heap.available_bytes(), MIN_HEAP_SIZE - heap.used_bytes());
+
+        for (i, &(addr, size, layout)) in live.iter().enumerate() {
+            let sentinel = 0xA5A5_0000_0000_0000usize | size;
+            unsafe {
+                assert_eq!(*(addr as *const usize), sentinel);
+                assert_eq!(*((addr + size - 1) as *const u8), (i + 1) as u8);
+                heap.deallocate(addr, layout);
+            }
+        }
+        assert_eq!(heap.used_bytes(), 0);
+        assert_eq!(heap.available_bytes(), MIN_HEAP_SIZE);
+    }
+}
+
+#[test]
+fn slab_4096_refill_fallback_on_tight_heap() {
+    let mut heap = TestHeap::new(MIN_HEAP_SIZE);
+
+    let l_16k = Layout::from_size_align(16384, 8).unwrap();
+    let l_8k = Layout::from_size_align(8192, 8).unwrap();
+    let l_64 = Layout::from_size_align(64, 8).unwrap();
+    let l_4k = Layout::from_size_align(4096, 4096).unwrap();
+
+    let p_16k = heap.allocate(l_16k).unwrap();
+    let p_8k = heap.allocate(l_8k).unwrap();
+    // Slab<64, 64> reserves 4 KiB, leaving exactly 4 KiB free in buddy.
+    let p_64 = heap.allocate(l_64).unwrap();
+
+    // Slab<4096, 2> tries 8 KiB, fails, and falls back to a single 4 KiB block.
+    let p_4k = heap.allocate(l_4k).unwrap();
+    assert_valid_alloc(&heap, p_4k, l_4k);
+    unsafe {
+        *(p_4k as *mut usize) = 0xCAFE_BABE_1234_5678;
+        assert_eq!(*(p_4k as *const usize), 0xCAFE_BABE_1234_5678);
+    }
+    assert_eq!(heap.used_bytes(), 16384 + 8192 + 64 + 4096);
+
+    // No buddy memory or cached 4096 B slab blocks remain.
+    assert_eq!(heap.allocate(l_4k), Err(AllocError));
+
+    unsafe {
+        heap.deallocate(p_4k, l_4k);
+        heap.deallocate(p_64, l_64);
+        heap.deallocate(p_8k, l_8k);
+        heap.deallocate(p_16k, l_16k);
+    }
+    assert_eq!(heap.used_bytes(), 0);
+    assert_eq!(heap.available_bytes(), MIN_HEAP_SIZE);
+}
+
+#[test]
+fn slab_halving_fallback_down_to_single_block() {
+    let backing = BackingBuffer::new(PAGE_ALIGN);
+    let start = backing.start_addr();
+    let end = start + backing.size();
+    let mut buddy = buddy_system_allocator::Heap::<32>::new();
+    let mut slab = unsafe { Slab::<64, 64>::new(0, 0) };
+    let layout = Layout::from_size_align(64, 64).unwrap();
+
+    let mut live = [0usize; 64];
+    let mut live_count = 0usize;
+
+    let check_and_record = |addr: usize,
+                            slab: &Slab<64, 64>,
+                            buddy: &buddy_system_allocator::Heap<32>,
+                            live: &mut [usize; 64],
+                            live_count: &mut usize| {
+        assert!(addr >= start && addr + 64 <= end);
+        assert_eq!(addr & 63, 0);
+        for &prev in &live[..*live_count] {
+            assert!(
+                prev + 64 <= addr || addr + 64 <= prev,
+                "block {addr:#x} overlaps {prev:#x}"
+            );
+        }
+        live[*live_count] = addr;
+        *live_count += 1;
+        assert_eq!(
+            buddy.stats_alloc_actual() - slab.free_blocks() * 64,
+            *live_count * 64
+        );
+    };
+
+    // Phase 1: 2048 B available -> halves 4096 -> 2048 (32 blocks).
+    unsafe { buddy.add_to_heap(start, start + 2048) };
+    let first = slab.allocate(layout, &mut buddy).unwrap();
+    assert_eq!(slab.free_blocks(), 31);
+    check_and_record(first, &slab, &buddy, &mut live, &mut live_count);
+    for _ in 0..31 {
+        let addr = slab.allocate(layout, &mut buddy).unwrap();
+        check_and_record(addr, &slab, &buddy, &mut live, &mut live_count);
+    }
+    assert_eq!(slab.free_blocks(), 0);
+    assert_eq!(slab.allocate(layout, &mut buddy), Err(AllocError));
+
+    // Phase 2: 512 B available -> halves 4096 -> 2048 -> 1024 -> 512 (8 blocks).
+    unsafe { buddy.add_to_heap(start + 2048, start + 2560) };
+    let next = slab.allocate(layout, &mut buddy).unwrap();
+    assert_eq!(slab.free_blocks(), 7);
+    check_and_record(next, &slab, &buddy, &mut live, &mut live_count);
+    for _ in 0..7 {
+        let addr = slab.allocate(layout, &mut buddy).unwrap();
+        check_and_record(addr, &slab, &buddy, &mut live, &mut live_count);
+    }
+    assert_eq!(slab.free_blocks(), 0);
+    assert_eq!(slab.allocate(layout, &mut buddy), Err(AllocError));
+
+    // Phase 3: 64 B available -> halves all the way down to blocks == 1 (64 B).
+    unsafe { buddy.add_to_heap(start + 2560, start + 2624) };
+    let single = slab.allocate(layout, &mut buddy).unwrap();
+    assert_eq!(slab.free_blocks(), 0);
+    check_and_record(single, &slab, &buddy, &mut live, &mut live_count);
+
+    // Exhausted: even single-block fallback fails.
+    assert_eq!(slab.allocate(layout, &mut buddy), Err(AllocError));
+    assert_eq!(live_count, 41);
+
+    for &addr in &live[..live_count] {
+        slab.deallocate(addr);
+    }
+    assert_eq!(slab.free_blocks(), 41);
+    assert_eq!(buddy.stats_alloc_actual() - slab.free_blocks() * 64, 0);
+}
