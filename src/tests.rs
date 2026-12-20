@@ -555,14 +555,15 @@ fn slab_halving_fallback_down_to_single_block() {
     let start = backing.start_addr();
     let end = start + backing.size();
     let mut buddy = buddy_system_allocator::Heap::<32>::new();
-    let mut slab = unsafe { Slab::<64, 64>::new(0, 0) };
-    let layout = Layout::from_size_align(64, 64).unwrap();
+    let mut slab = Slab::new_empty();
+    let layout_block_size = 64;
+    let refill_blocks = 64;
 
     let mut live = [0usize; 64];
     let mut live_count = 0usize;
 
     let check_and_record = |addr: usize,
-                            slab: &Slab<64, 64>,
+                            slab: &Slab,
                             buddy: &buddy_system_allocator::Heap<32>,
                             live: &mut [usize; 64],
                             live_count: &mut usize| {
@@ -584,36 +585,55 @@ fn slab_halving_fallback_down_to_single_block() {
 
     // Phase 1: 2048 B available -> halves 4096 -> 2048 (32 blocks).
     unsafe { buddy.add_to_heap(start, start + 2048) };
-    let first = slab.allocate(layout, &mut buddy).unwrap();
+    let first = slab
+        .allocate(layout_block_size, refill_blocks, &mut buddy)
+        .unwrap();
     assert_eq!(slab.free_blocks(), 31);
     check_and_record(first, &slab, &buddy, &mut live, &mut live_count);
     for _ in 0..31 {
-        let addr = slab.allocate(layout, &mut buddy).unwrap();
+        let addr = slab
+            .allocate(layout_block_size, refill_blocks, &mut buddy)
+            .unwrap();
         check_and_record(addr, &slab, &buddy, &mut live, &mut live_count);
     }
     assert_eq!(slab.free_blocks(), 0);
-    assert_eq!(slab.allocate(layout, &mut buddy), Err(AllocError));
+    assert_eq!(
+        slab.allocate(layout_block_size, refill_blocks, &mut buddy),
+        Err(AllocError)
+    );
 
     // Phase 2: 512 B available -> halves 4096 -> 2048 -> 1024 -> 512 (8 blocks).
     unsafe { buddy.add_to_heap(start + 2048, start + 2560) };
-    let next = slab.allocate(layout, &mut buddy).unwrap();
+    let next = slab
+        .allocate(layout_block_size, refill_blocks, &mut buddy)
+        .unwrap();
     assert_eq!(slab.free_blocks(), 7);
     check_and_record(next, &slab, &buddy, &mut live, &mut live_count);
     for _ in 0..7 {
-        let addr = slab.allocate(layout, &mut buddy).unwrap();
+        let addr = slab
+            .allocate(layout_block_size, refill_blocks, &mut buddy)
+            .unwrap();
         check_and_record(addr, &slab, &buddy, &mut live, &mut live_count);
     }
     assert_eq!(slab.free_blocks(), 0);
-    assert_eq!(slab.allocate(layout, &mut buddy), Err(AllocError));
+    assert_eq!(
+        slab.allocate(layout_block_size, refill_blocks, &mut buddy),
+        Err(AllocError)
+    );
 
     // Phase 3: 64 B available -> halves all the way down to blocks == 1 (64 B).
     unsafe { buddy.add_to_heap(start + 2560, start + 2624) };
-    let single = slab.allocate(layout, &mut buddy).unwrap();
+    let single = slab
+        .allocate(layout_block_size, refill_blocks, &mut buddy)
+        .unwrap();
     assert_eq!(slab.free_blocks(), 0);
     check_and_record(single, &slab, &buddy, &mut live, &mut live_count);
 
     // Exhausted: even single-block fallback fails.
-    assert_eq!(slab.allocate(layout, &mut buddy), Err(AllocError));
+    assert_eq!(
+        slab.allocate(layout_block_size, refill_blocks, &mut buddy),
+        Err(AllocError)
+    );
     assert_eq!(live_count, 41);
 
     for &addr in &live[..live_count] {
@@ -621,4 +641,98 @@ fn slab_halving_fallback_down_to_single_block() {
     }
     assert_eq!(slab.free_blocks(), 41);
     assert_eq!(buddy.stats_alloc_actual() - slab.free_blocks() * 64, 0);
+}
+
+#[test]
+fn slab_index_matches_all_boundaries() {
+    for key in 0..=MAX_SLAB_SIZE {
+        let expected = match key {
+            0..=64 => 0,
+            65..=128 => 1,
+            129..=256 => 2,
+            257..=512 => 3,
+            513..=1024 => 4,
+            1025..=2048 => 5,
+            2049..=4096 => 6,
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            Heap::slab_index(key),
+            expected,
+            "unexpected slab index for key {key}"
+        );
+    }
+
+    let heap = new_heap();
+    let boundaries = [
+        (0, 1, 64),
+        (64, 1, 64),
+        (65, 1, 128),
+        (128, 1, 128),
+        (129, 1, 256),
+        (256, 1, 256),
+        (257, 1, 512),
+        (512, 1, 512),
+        (513, 1, 1024),
+        (1024, 1, 1024),
+        (1025, 1, 2048),
+        (2048, 1, 2048),
+        (2049, 1, 4096),
+        (4096, 1, 4096),
+        (16, 4096, 4096),
+        (16, 8192, 16),
+        (4097, 8, 4097),
+    ];
+    for (size, align, expected_max) in boundaries {
+        let layout = Layout::from_size_align(size, align).unwrap();
+        assert_eq!(heap.usable_size(layout), (size, expected_max));
+    }
+}
+
+#[test]
+fn slab_refill_allocates_in_ascending_address_order() {
+    let mut heap = new_heap();
+
+    let l_64 = Layout::from_size_align(64, 64).unwrap();
+    let mut addrs_64 = [0usize; 64];
+    for slot in &mut addrs_64 {
+        *slot = heap.allocate(l_64).unwrap();
+        assert_valid_alloc(&heap, *slot, l_64);
+    }
+    for (i, &addr) in addrs_64.iter().enumerate() {
+        assert_eq!(addr, addrs_64[0] + i * 64);
+    }
+
+    let l_512 = Layout::from_size_align(512, 512).unwrap();
+    let mut addrs_512 = [0usize; 8];
+    for slot in &mut addrs_512 {
+        *slot = heap.allocate(l_512).unwrap();
+        assert_valid_alloc(&heap, *slot, l_512);
+    }
+    for (i, &addr) in addrs_512.iter().enumerate() {
+        assert_eq!(addr, addrs_512[0] + i * 512);
+    }
+
+    let l_4096 = Layout::from_size_align(4096, 4096).unwrap();
+    let mut addrs_4096 = [0usize; 2];
+    for slot in &mut addrs_4096 {
+        *slot = heap.allocate(l_4096).unwrap();
+        assert_valid_alloc(&heap, *slot, l_4096);
+    }
+    for (i, &addr) in addrs_4096.iter().enumerate() {
+        assert_eq!(addr, addrs_4096[0] + i * 4096);
+    }
+
+    unsafe {
+        for addr in addrs_64 {
+            heap.deallocate(addr, l_64);
+        }
+        for addr in addrs_512 {
+            heap.deallocate(addr, l_512);
+        }
+        for addr in addrs_4096 {
+            heap.deallocate(addr, l_4096);
+        }
+    }
+    assert_eq!(heap.used_bytes(), 0);
 }

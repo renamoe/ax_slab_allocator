@@ -1,133 +1,140 @@
 //! Fixed-block-size slab backed by an intrusive singly-linked free list.
 
-use alloc::alloc::Layout;
-
 use super::AllocError;
 
-/// A slab managing fixed-size blocks of `BLK_SIZE` bytes, refilling up to
-/// `REFILL_BLOCKS` blocks at a time from the backing buddy allocator.
+/// A slab managing fixed-size blocks via an intrusive free list.
 ///
-/// `BLK_SIZE` must be at least `size_of::<usize>()` (to store an intrusive
-/// [`FreeBlock`] pointer) and a power of two at most `4096`. `REFILL_BLOCKS`
-/// must be a nonzero power of two such that `REFILL_BLOCKS * BLK_SIZE` does
-/// not overflow `usize`. When refilling, chunks are requested with alignment
-/// `chunk_size.min(4096)`, which is always at least `BLK_SIZE` for every
-/// fallback size down to a single block.
-pub struct Slab<const BLK_SIZE: usize, const REFILL_BLOCKS: usize> {
-    free_block_list: FreeBlockList<BLK_SIZE>,
+/// The block size and nominal refill count are supplied by the owning [`Heap`]
+/// on refill and accounting paths, keeping all slab tiers structurally
+/// identical on the `pop`/`deallocate` hot path.
+///
+/// Callers must ensure `block_size` is at least `size_of::<usize>()` (to store
+/// an intrusive [`FreeBlock`] pointer) and a power of two at most `4096`, and
+/// that `refill_blocks` is a nonzero power of two whose product with
+/// `block_size` does not overflow `usize`.
+pub struct Slab {
+    free_block_list: FreeBlockList,
 }
 
-impl<const BLK_SIZE: usize, const REFILL_BLOCKS: usize> Slab<BLK_SIZE, REFILL_BLOCKS> {
-    /// Creates a new [`Slab`] over the `[start_addr, start_addr + slab_size)`
-    /// region, dividing it into `slab_size / BLK_SIZE` blocks.
-    ///
-    /// Passing `(0, 0)` creates an empty slab with zero blocks without
-    /// dereferencing `start_addr`.
-    ///
-    /// # Safety
-    ///
-    /// If `slab_size >= BLK_SIZE`, `[start_addr, start_addr + slab_size)` must
-    /// be valid, writable, unused memory aligned suitably for [`FreeBlock`] and
-    /// `BLK_SIZE`, and must outlive the slab.
-    pub unsafe fn new(start_addr: usize, slab_size: usize) -> Slab<BLK_SIZE, REFILL_BLOCKS> {
-        const {
-            assert!(BLK_SIZE >= core::mem::size_of::<FreeBlock>());
-            assert!(BLK_SIZE.is_power_of_two());
-            assert!(BLK_SIZE <= 4096);
-            assert!(REFILL_BLOCKS >= 1);
-            assert!(REFILL_BLOCKS.is_power_of_two());
-            assert!(REFILL_BLOCKS.checked_mul(BLK_SIZE).is_some());
-        }
-        let num_of_blocks = slab_size / BLK_SIZE;
+impl Slab {
+    /// Creates an empty [`Slab`] containing zero free blocks.
+    pub const fn new_empty() -> Slab {
         Slab {
-            free_block_list: FreeBlockList::new(start_addr, BLK_SIZE, num_of_blocks),
+            free_block_list: FreeBlockList::new_empty(),
         }
     }
 
     /// Returns the number of free blocks currently cached in this slab.
+    #[inline]
     pub fn free_blocks(&self) -> usize {
         self.free_block_list.len()
     }
 
-    /// Splits `[start_addr, start_addr + slab_size)` into `slab_size / BLK_SIZE`
-    /// blocks and pushes them onto the slab's free list in ascending order so
-    /// the highest-addressed block ends up at the head.
+    /// Pops the head block from the free list, returning its starting address.
+    #[inline]
+    pub fn pop(&mut self) -> Option<usize> {
+        self.free_block_list.pop().map(|block| block.addr())
+    }
+
+    /// Splits `[start_addr, start_addr + num_of_blocks * block_size)` into
+    /// `num_of_blocks` blocks and pushes them onto the free list in reverse
+    /// order so `start_addr` ends up at the head and fresh allocations proceed
+    /// in ascending address order.
     ///
     /// # Safety
     ///
-    /// `[start_addr, start_addr + slab_size)` must be valid, writable, unused
-    /// memory aligned for [`FreeBlock`] and outliving this slab.
-    pub unsafe fn grow(&mut self, start_addr: usize, slab_size: usize) {
-        let num_of_blocks = slab_size / BLK_SIZE;
-        for i in 0..num_of_blocks {
-            let new_block = (start_addr + i * BLK_SIZE) as *mut FreeBlock;
-            self.free_block_list.push(&mut *new_block);
+    /// - `start_addr + num_of_blocks * block_size` must not overflow `usize`.
+    /// - `[start_addr, start_addr + num_of_blocks * block_size)` must be valid,
+    ///   writable, unused memory aligned for [`FreeBlock`] and outliving this
+    ///   slab.
+    pub unsafe fn grow(&mut self, start_addr: usize, block_size: usize, num_of_blocks: usize) {
+        let mut head = self.free_block_list.head.take();
+        let mut addr = start_addr + num_of_blocks * block_size;
+        for _ in 0..num_of_blocks {
+            addr -= block_size;
+            let new_block = &mut *(addr as *mut FreeBlock);
+            new_block.next = head;
+            head = Some(new_block);
         }
+        self.free_block_list.head = head;
+        self.free_block_list.len += num_of_blocks;
     }
 
-    /// Allocates a single block of `BLK_SIZE` bytes from this slab.
+    /// Refills this slab from `buddy`, halving the requested block count from
+    /// `refill_blocks` down to `1` block on allocation failure.
     ///
-    /// If the free list is empty, requests `REFILL_BLOCKS * BLK_SIZE` bytes
-    /// from `buddy` with alignment `(blocks * BLK_SIZE).min(4096)`. If that
-    /// fails, automatically halves the requested block count down to `1` block
-    /// (`BLK_SIZE`) before returning [`AllocError`].
-    pub fn allocate(
-        &mut self,
-        _layout: Layout,
-        buddy: &mut buddy_system_allocator::Heap<32>,
-    ) -> Result<usize, AllocError> {
-        match self.free_block_list.pop() {
-            Some(block) => Ok(block.addr()),
-            None => self.refill(buddy),
-        }
-    }
-
-    /// Cold slow path that refills this slab from `buddy`, halving the batch
-    /// size from `REFILL_BLOCKS` down to `1` block on allocation failure.
+    /// When a chunk is obtained, block `0` is returned directly without pushing
+    /// or popping it through the free list, and the remaining `blocks - 1`
+    /// blocks are pushed in reverse order so subsequent allocations proceed in
+    /// ascending address order.
+    ///
+    /// Chunks are requested with alignment `chunk_size.min(4096)`, preserving
+    /// page alignment at or above `4096` bytes while avoiding buddy size
+    /// inflation during sub-page fallback.
     #[cold]
-    #[inline(never)]
-    fn refill(
+    pub fn refill(
         &mut self,
+        block_size: usize,
+        refill_blocks: usize,
         buddy: &mut buddy_system_allocator::Heap<32>,
     ) -> Result<usize, AllocError> {
-        const {
-            assert!(BLK_SIZE >= core::mem::size_of::<FreeBlock>());
-            assert!(BLK_SIZE.is_power_of_two());
-            assert!(BLK_SIZE <= 4096);
-            assert!(REFILL_BLOCKS >= 1);
-            assert!(REFILL_BLOCKS.is_power_of_two());
-            assert!(REFILL_BLOCKS.checked_mul(BLK_SIZE).is_some());
-        }
-        let mut blocks = REFILL_BLOCKS;
+        debug_assert!(block_size >= core::mem::size_of::<FreeBlock>());
+        debug_assert!(block_size.is_power_of_two());
+        debug_assert!(block_size <= 4096);
+        debug_assert!(refill_blocks >= 1);
+        debug_assert!(refill_blocks.is_power_of_two());
+        debug_assert!(refill_blocks.checked_mul(block_size).is_some());
+
+        let mut blocks = refill_blocks;
         while blocks >= 1 {
-            let chunk_size = blocks * BLK_SIZE;
+            let chunk_size = blocks * block_size;
             // Keep page alignment for >= 4 KiB chunks, and drop alignment to
-            // `chunk_size` (which is a power of two >= BLK_SIZE) when falling
+            // `chunk_size` (which is a power of two >= block_size) when falling
             // back below 4 KiB so buddy does not round the allocation back up
             // to 4096 bytes.
             let align = chunk_size.min(4096);
-            // SAFETY: `BLK_SIZE` (<= 4096) and `blocks` are nonzero powers of
+            // SAFETY: `block_size` (<= 4096) and `blocks` are nonzero powers of
             // two whose product does not overflow, so `chunk_size` and `align`
-            // are valid nonzero powers of two with `BLK_SIZE <= align <= chunk_size`.
-            let layout = unsafe { Layout::from_size_align_unchecked(chunk_size, align) };
+            // are valid nonzero powers of two with `block_size <= align <= chunk_size`.
+            let layout =
+                unsafe { alloc::alloc::Layout::from_size_align_unchecked(chunk_size, align) };
             if let Ok(ptr) = buddy.alloc(layout) {
                 let addr = ptr.as_ptr() as usize;
-                if blocks == 1 {
-                    return Ok(addr);
+                if blocks > 1 {
+                    // Return block `0` directly and cache blocks `1..blocks` in
+                    // ascending order.
+                    unsafe {
+                        self.grow(addr + block_size, block_size, blocks - 1);
+                    }
                 }
-                unsafe {
-                    self.grow(addr, chunk_size);
-                }
-                return Ok(self.free_block_list.pop().unwrap().addr());
+                return Ok(addr);
             }
             blocks >>= 1;
         }
         Err(AllocError)
     }
 
+    /// Allocates a single block of `block_size` bytes from this slab.
+    ///
+    /// Pops from the free list on the fast path and falls back to
+    /// [`Slab::refill`] when the free list is empty.
+    #[cfg(test)]
+    pub fn allocate(
+        &mut self,
+        block_size: usize,
+        refill_blocks: usize,
+        buddy: &mut buddy_system_allocator::Heap<32>,
+    ) -> Result<usize, AllocError> {
+        match self.pop() {
+            Some(addr) => Ok(addr),
+            None => self.refill(block_size, refill_blocks, buddy),
+        }
+    }
+
     /// Returns a block at `ptr` back to this slab's free list.
     ///
     /// Blocks are retained by the slab and never returned to the buddy allocator.
+    #[inline]
     pub fn deallocate(&mut self, ptr: usize) {
         let ptr = ptr as *mut FreeBlock;
         unsafe {
@@ -136,39 +143,26 @@ impl<const BLK_SIZE: usize, const REFILL_BLOCKS: usize> Slab<BLK_SIZE, REFILL_BL
     }
 }
 
-/// Intrusive singly-linked LIFO list of free blocks of size `BLK_SIZE`.
-struct FreeBlockList<const BLK_SIZE: usize> {
+/// Intrusive singly-linked LIFO list of free blocks.
+struct FreeBlockList {
     len: usize,
     head: Option<&'static mut FreeBlock>,
 }
 
-impl<const BLK_SIZE: usize> FreeBlockList<BLK_SIZE> {
-    /// Builds a free list over `num_of_blocks` contiguous blocks starting at
-    /// `start_addr`, placing block `0` at the head.
-    unsafe fn new(
-        start_addr: usize,
-        block_size: usize,
-        num_of_blocks: usize,
-    ) -> FreeBlockList<BLK_SIZE> {
-        let mut new_list = FreeBlockList::new_empty();
-        for i in (0..num_of_blocks).rev() {
-            let new_block = (start_addr + i * block_size) as *mut FreeBlock;
-            new_list.push(&mut *new_block);
-        }
-        new_list
-    }
-
+impl FreeBlockList {
     /// Creates an empty free list.
-    fn new_empty() -> FreeBlockList<BLK_SIZE> {
+    const fn new_empty() -> FreeBlockList {
         FreeBlockList { len: 0, head: None }
     }
 
     /// Returns the number of free blocks currently in the list.
+    #[inline]
     fn len(&self) -> usize {
         self.len
     }
 
     /// Pops the head block from the free list.
+    #[inline]
     fn pop(&mut self) -> Option<&'static mut FreeBlock> {
         self.head.take().map(|node| {
             self.head = node.next.take();
@@ -178,16 +172,11 @@ impl<const BLK_SIZE: usize> FreeBlockList<BLK_SIZE> {
     }
 
     /// Pushes `free_block` onto the head of the free list.
+    #[inline]
     fn push(&mut self, free_block: &'static mut FreeBlock) {
         free_block.next = self.head.take();
         self.len += 1;
         self.head = Some(free_block);
-    }
-
-    /// Returns `true` if the free list contains no blocks.
-    #[allow(dead_code)]
-    fn is_empty(&self) -> bool {
-        self.head.is_none()
     }
 }
 
@@ -198,6 +187,7 @@ struct FreeBlock {
 
 impl FreeBlock {
     /// Returns the starting address of this block.
+    #[inline]
     fn addr(&self) -> usize {
         self as *const _ as usize
     }
