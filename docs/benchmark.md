@@ -9,7 +9,7 @@
 围绕本项目“面向 `no_std` 系统与内核的两级混合分配器（`64..=4096 B` 7 档 Slab + `buddy_system_allocator::Heap<32>` 后端）”的定位，基准测试对比 `ax_slab_allocator::Heap`（`ax_slab`）与纯基线 `buddy_system_allocator::Heap<32>`（`buddy`），重点覆盖 4 类问题：
 
 1. **快路径增益**：预热后的 `O(1)` 侵入式 LIFO 链表相对于 Buddy 拆块与合并的吞吐提升；
-2. **慢路径与扩容毛刺**：冷启动触发分级批量扩容与降级回退（`Slab::refill` / `Slab::grow`）、路由边界（`4096` vs `4097` B、`align = 4096` vs `8192` B）以及同阶碎片下 Buddy `O(k)` 合并退化导致的尾延迟；
+2. **慢路径与扩容毛刺**：冷启动触发分级批量扩容、降级回退与顺地址挂链（`Slab::refill` / `Slab::grow`）、无分支路由与边界（`4096` vs `4097` B、`align = 4096` vs `8192` B）以及同阶碎片下 Buddy `O(k)` 合并退化导致的尾延迟；
 3. **空间效率与已知权衡**：`64 B` 最小块带来的内部碎片、Slab 空闲块永不归还 Buddy 引起的**阶段切换内存滞留**，以及小堆下的提前 OOM 边界；
 4. **内核典型宏负载**：确定性 PRNG 预生成的稳态混合流、突发波浪脉冲、大对齐混合流及 `add_memory` 多区域非连续扩容。
 
@@ -55,7 +55,7 @@ cargo bench --bench workloads -- --baseline before
 
 ## 3. 最新实测快照
 
-以下数据采集自 `rustc 1.99.0`（`macos-aarch64`，64-bit），为完成分级扩容与自动减半降级回退优化后的实测结果（与优化前 `SET_SIZE = 64` 基线的详细对比请参阅 [优化日志](optimizations.md)）：
+以下数据采集自 `rustc 1.99.0`（`macos-aarch64`，64-bit），为完成分级扩容与降级回退、同构数组无分支路由以及顺地址扩容优化后的最新实测结果（与历次优化前的详细对比请参阅 [优化日志](optimizations.md)）：
 
 ### 3.1 `cargo bench --bench report` 完整输出
 
@@ -66,16 +66,16 @@ cargo bench --bench workloads -- --baseline before
 
 | Scenario | Allocator | Op | Samples | Mean (ns) | p50 | p95 | p99 | p99.9 | Max |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| cold_kernel_steady | `ax_slab` | alloc | 10511 | 14.7 | 0 | 42 | 42 | 83 | 4417 |
-| cold_kernel_steady | `buddy` | alloc | 10511 | 14.1 | 0 | 42 | 42 | 42 | 125 |
-| cold_kernel_steady | `ax_slab` | dealloc | 10511 | 14.1 | 0 | 42 | 42 | 83 | 125 |
-| cold_kernel_steady | `buddy` | dealloc | 10511 | 20.4 | 0 | 42 | 125 | 292 | 625 |
-| warm_small_churn | `ax_slab` | alloc | 10512 | 13.9 | 0 | 42 | 42 | 42 | 84 |
-| warm_small_churn | `buddy` | alloc | 10512 | 15.7 | 0 | 42 | 42 | 42 | 8542 |
-| warm_small_churn | `ax_slab` | dealloc | 10512 | 13.5 | 0 | 42 | 42 | 42 | 84 |
-| warm_small_churn | `buddy` | dealloc | 10512 | 29.1 | 0 | 84 | 292 | 458 | 32167 |
-| fragmented_4096_free | `ax_slab` | dealloc | 2048 | 14.1 | 0 | 42 | 42 | 42 | 42 |
-| fragmented_4096_free | `buddy` | dealloc | 2048 | 1053.3 | 625 | 2375 | 2708 | 17084 | 38042 |
+| cold_kernel_steady | `ax_slab` | alloc | 10511 | 23.5 | 41 | 42 | 83 | 208 | 917 |
+| cold_kernel_steady | `buddy` | alloc | 10511 | 23.4 | 41 | 42 | 42 | 84 | 166 |
+| cold_kernel_steady | `ax_slab` | dealloc | 10511 | 23.4 | 41 | 42 | 83 | 208 | 375 |
+| cold_kernel_steady | `buddy` | dealloc | 10511 | 47.3 | 42 | 125 | 417 | 1083 | 1625 |
+| warm_small_churn | `ax_slab` | alloc | 10512 | 22.4 | 41 | 42 | 83 | 84 | 167 |
+| warm_small_churn | `buddy` | alloc | 10512 | 21.5 | 41 | 42 | 42 | 42 | 166 |
+| warm_small_churn | `ax_slab` | dealloc | 10512 | 20.8 | 0 | 42 | 42 | 42 | 84 |
+| warm_small_churn | `buddy` | dealloc | 10512 | 66.6 | 41 | 333 | 1000 | 1375 | 1583 |
+| fragmented_4096_free | `ax_slab` | dealloc | 2048 | 36.0 | 42 | 42 | 42 | 83 | 125 |
+| fragmented_4096_free | `buddy` | dealloc | 2048 | 1976.6 | 1166 | 5791 | 7083 | 7750 | 8125 |
 
 #### Memory Efficiency & Internal Fragmentation (32 MiB Heap)
 
@@ -125,13 +125,13 @@ cargo bench --bench workloads -- --baseline before
 
 | Criterion 用例 | `ax_slab` | `buddy` | 对比 |
 | --- | ---: | ---: | --- |
-| `slab_warm_single/64`（单次 `alloc + dealloc`） | `1.65 ns`（`604.5 Melem/s`） | `41.65 ns`（`24.0 Melem/s`） | **~25.2x** 更快 |
-| `kernel_steady_churn/no_touch`（20k 步混合流） | `54.20 µs`（`387.9 Melem/s`） | `134.49 µs`（`156.3 Melem/s`） | **~2.48x** 更快 |
+| `slab_warm_single/64`（单次 `alloc + dealloc`） | `1.07 ns`（`935.6 Melem/s`） | `41.65 ns`（`24.0 Melem/s`） | **~39.0x** 更快 |
+| `kernel_steady_churn/no_touch`（20k 步混合流） | `26.20 µs`（`802.3 Melem/s`） | `134.49 µs`（`156.3 Melem/s`） | **~5.13x** 更快 |
 
 ---
 
 ## 4. 关键结论
 
-- **明显优势场景**：在预热稳态的小/中对象混合负载与高碎片释放场景中，`ax_slab` 将单次快路径延迟压至约 `1.65 ns`（得益于 `#[cold] #[inline(never)] fn refill` 分离冷路径），并在 `fragmented_4096_free` 场景下彻底消除了 Buddy 释放合并时的 `O(k)` 尾延迟毛刺（`p99` `42 ns` vs `2708 ns`）。
-- **紧缺堆与冷扩容大幅改善**：引入分级扩容批量（`4 KiB` / `8 KiB`）与自动减半降级回退后，`32 KiB` 最小堆已可 `7/7` 全档位通过；`1 MiB` 连续内核分配至 OOM 的已分配利用率达到 `98.85%`（逼近纯 Buddy 的 `99.62%`）；`cold_kernel_steady/alloc` `Max` 尾刺从 `17583 ns` 压低至 `4417 ns`。
+- **明显优势场景**：经同构数组、无分支 `leading_zeros` 路由、热路径 `#[inline]` 与顺地址扩容优化后，`ax_slab` 单次快路径延迟压至约 `1.07 ns`（`935.6 Melem/s`），`kernel_steady_churn/no_touch` 混合负载达 `26.20 µs`（`802.3 Melem/s`，约 **`5.13x`** 快于纯 Buddy）；并在 `fragmented_4096_free` 场景下彻底消除了 Buddy 释放合并时的 `O(k)` 尾延迟毛刺（`p99` `42 ns` vs `7083 ns`）。
+- **紧缺堆与冷扩容大幅改善**：引入分级扩容批量（`4 KiB` / `8 KiB`）与自动减半降级回退后，`32 KiB` 最小堆已可 `7/7` 全档位通过；`1 MiB` 连续内核分配至 OOM 的已分配利用率达到 `98.85%`（逼近纯 Buddy 的 `99.62%`）；结合顺地址发放与无乘法 `Slab::grow`，`cold_kernel_steady/alloc` `Max` 尾刺已从最初的 `17583 ns` 压低至 **`917 ns`**。
 - **当前主要权衡**：由于 Slab 空闲块目前仍永不归还给 Buddy，在“先大量分配小块后全部释放、再转大块分配”的阶段切换场景下，有效可分配容量（`39.84%` / `48.44%`）仍显著低于纯 Buddy。这与 [架构分析文档](architecture.md#61-容量与碎片权衡阶段切换内存滞留) 中的分析一致。

@@ -105,3 +105,76 @@
 
 - **表 2（稳态内存效率与内部碎片）**：各负载 `Peak Used` 与 `Avg Used/Req` 与优化前完全一致；
 - **表 3.1（阶段切换内存滞留）**：`4 MiB: 64B (60%) -> Free -> 8 KiB` 仍为 `39.84%`，`64..1024B (50%) -> Free -> 64 KiB` 仍为 `48.44%`。这是由于 Slab 空闲块目前永不归还给 Buddy，后续如需改善阶段切换场景，需引入按页/按批次回收机制。
+
+---
+
+## 2. 同构 Slab 数组、无分支路由与顺地址扩容（2026-12-20）
+
+### 2.1 问题根源
+
+- 原 7 档 `Slab<BLK_SIZE, REFILL_BLOCKS>` 因常量泛型产生 7 份独立单态化类型，每次分配/释放需走 8 分支 `match`（`layout_to_allocator`），在随机混合尺寸负载下分支预测失败率高且代码体积偏大；
+- 跨 crate 调用 `Heap::allocate` / `Heap::deallocate` 未标注 `#[inline]`，静态布局调用方无法在编译期常量折叠路由索引；
+- `Slab::grow` 按升序头插导致首次连续分配按**高地址 → 低地址**逆序发放；扩容路径仍对即将返回的第 `0` 块多做一次 `push + pop`；循环内将 `usize` 强转为 `*mut FreeBlock` 阻碍 LLVM 别名分析，导致 `self.free_block_list.{head, len}` 反复重载并伴随 `i * block_size` 乘法开销。
+
+### 2.2 实现内容
+
+涉及文件：[src/lib.rs](../src/lib.rs)、[src/slab.rs](../src/slab.rs)、[src/tests.rs](../src/tests.rs)。
+
+#### （1）同构 `Slab` 数组与静态配置表（`src/lib.rs`、`src/slab.rs`）
+
+- 移除 `Slab` 与 `FreeBlockList` 的常量泛型参数，收敛为同构结构体（热路径 `pop` / `deallocate` 零档位元数据依赖）；
+- 移除私有 `HeapAllocator` 枚举、`layout_to_allocator` 以及死代码 `Heap::_grow`、`FreeBlockList::{new, is_empty}`；
+- `Heap` 改为 `slabs: [Slab; 7]` + 静态表 `const SLAB_TIERS: [(usize, usize); 7]`，配合 `const _: ()` 在编译期校验全部档位的 `block_size`、`refill_blocks` 合法性以及 7 档冷启动总计 `32 KiB == MIN_HEAP_SIZE`。
+
+#### （2）无分支 `leading_zeros` 路由与热路径 `#[inline]`（`src/lib.rs`）
+
+- 新增无分支档位索引函数（仅在 `key = layout.size().max(layout.align()) <= 4096` 时调用）：
+
+  ```rust
+  #[inline]
+  pub(crate) const fn slab_index(key: usize) -> usize {
+      let n = key.saturating_sub(1) | ((1usize << MIN_SLAB_SHIFT) - 1);
+      (usize::BITS - MIN_SLAB_SHIFT - n.leading_zeros()) as usize
+  }
+  ```
+
+- 在 `Heap::allocate`、`Heap::deallocate`、`Heap::usable_size` 上标注 `#[inline]`，使用 `get_unchecked_mut(idx)`（由 `key <= MAX_SLAB_SIZE` 保证 `idx < 7`）访问目标 `Slab`，同时保持冷路径 `refill_slab(idx)` 为 `#[cold] #[inline(never)]`，使固定尺寸调用方可在编译期常量折叠路由索引且不膨胀热路径指令缓存。
+
+#### （3）顺地址发放、直返第 0 块与寄存器本地 `Slab::grow`（`src/slab.rs`）
+
+- `Slab::refill` 在拿到 Buddy 块后直接返回块 `0`（`addr`），仅在 `blocks > 1` 时调用 `self.grow(addr + block_size, block_size, blocks - 1)`，省去第 `0` 块的 `FreeBlock` 写入与一次 `push + pop`；
+- `Slab::grow` 改为本地寄存器 `head` + `addr -= block_size` 倒序挂链，并在循环结束后一次性写回 `self.free_block_list.head` 与 `len`：既消除循环内乘法与别名重载，又令首次连续分配按**低地址 → 高地址**顺地址发放。
+
+#### （4）单元测试补充（`src/tests.rs`）
+
+- 适配 `slab_halving_fallback_down_to_single_block` 至同构 `Slab::new_empty()` / `allocate(...)` 接口；
+- 新增 `slab_index_matches_all_boundaries`：穷举校验 `0..=4096` 全部边界及 `usable_size`（含 `align = 4096` / `8192`）；
+- 新增 `slab_refill_allocates_in_ascending_address_order`：验证 `64 B`、`512 B`、`4096 B` 扩容后的连续分配均按顺地址递增（单测总数增至 `16`）。
+
+### 2.3 Bench 提升效果
+
+对比基线：Criterion `--baseline before_3b_2`（即完成优化 #1 后的状态，`rustc 1.99.0`，`macos-aarch64` 64-bit），以下全部 Criterion 用例均为 `p = 0.00 < 0.05`。
+
+#### （1）`workloads` 宏负载
+
+| 用例 | 优化前（`before_3b_2`） | 优化后 | 延迟变化 | 吞吐变化 |
+| --- | ---: | ---: | ---: | ---: |
+| `kernel_steady_churn/ax_slab/no_touch` | `52.54 µs` | **`26.20 µs`**（`802.3 Melem/s`） | **-52.7%** | **+111.6%** |
+| `kernel_steady_churn/ax_slab/with_touch` | `59.71 µs` | **`30.38 µs`**（`691.9 Melem/s`） | **-55.4%** | **+124.2%** |
+| `small_only_churn/ax_slab/no_touch` | `43.64 µs` | **`34.77 µs`**（`634.1 Melem/s`） | **-19.9%** | **+24.8%** |
+| `burst_wavefront/ax_slab/with_touch` | `40.71 µs` | **`36.52 µs`**（`448.6 Melem/s`） | **-14.7%** | **+17.2%** |
+
+#### （2）`micro` 微基准
+
+| 用例 | 优化前（`before_3b_2`） | 优化后 | 延迟变化 | 吞吐变化 |
+| --- | ---: | ---: | ---: | ---: |
+| `slab_warm_single/ax_slab/64` | `1.585 ns` | **`1.069 ns`**（`935.6 Melem/s`） | **-33.2%** | **+49.7%** |
+| `slab_cold_refill/ax_slab/64B_x64_1refill` | `168.15 ns` | **`164.10 ns`**（`390.0 Melem/s`） | **-2.5%** | **+2.6%** |
+| `slab_cold_refill/ax_slab/64B_x512_8refills` | `1.338 µs` | **`1.277 µs`**（`401.1 Melem/s`） | **-5.3%** | **+5.6%** |
+| `slab_cold_refill/ax_slab/512B_x256_4refills` | `546.73 ns` | **`357.29 ns`**（`716.5 Melem/s`） | **-35.5%** | **+55.1%** |
+| `slab_cold_refill/ax_slab/4096B_x256_4refills` | `792.23 ns` | **`588.76 ns`**（`434.8 Melem/s`） | **-24.6%** | **+32.6%** |
+
+#### （3）`report` 关键变化
+
+- **表 1**：`cold_kernel_steady/ax_slab/alloc` `Max` 从 `4417 ns` 进一步降至 **`917 ns`**（`p99.9` 为 `208 ns`）；
+- **表 2 / 3.1 / 3.2 / 4**：与优化 #1 完全一致（`32 KiB`–`1 MiB` 均 `7/7`，`1 MiB` OOM 已分配利用率 `98.85%`，`4 MiB` 为 `99.40%`）。
